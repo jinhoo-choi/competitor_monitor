@@ -484,7 +484,7 @@ class DeliveryIntegrityRegression(unittest.TestCase):
         bridge.acknowledge(self.queue, self.job["job_id"])
         self.assertEqual(self.queue.get(self.path)[0]["status"], "completed")
 
-    def test_all_withheld_finishes_without_report_or_history_change(self):
+    def test_all_withheld_sends_regular_status_without_marking_articles_seen(self):
         article = self.job['input']['items'][0]
         analysis = self.result['analyses'][article['article_id']]
         analysis.update(impact_score=4.5, impact_level='하',
@@ -496,16 +496,23 @@ class DeliveryIntegrityRegression(unittest.TestCase):
             self.consume()
         state = self.queue.get(self.path)[0]
         self.assertEqual(state['status'], 'delivery_complete')
-        self.assertTrue(state['no_delivery_required'])
-        self.assertTrue(state['review_required'])
-        self.assertIsNone(state['delivered_at'])
-        self.assertEqual(state['receipts'], {})
-        self.assertNotIn('expected_receipts', state)
-        self.assertNotIn('planned_seen_snapshot', state)
+        self.assertFalse(state.get('no_delivery_required'))
+        self.assertFalse(state.get('review_required'))
+        self.assertIsNotNone(state['delivered_at'])
+        self.assertEqual(list(state['receipts'].values()), ['accepted', 'accepted'])
+        self.assertEqual(set(state['receipts']), set(state['expected_receipts']))
+        self.assertEqual(state['planned_seen_snapshot'].encode(), before)
         self.assertEqual(Path('seen_articles.json').read_bytes(), before)
         self.assertEqual(state['seen_after_hash'], hashlib.sha256(before).hexdigest())
         save.assert_not_called()
-        self.server.sendmail.assert_not_called()
+        self.assertEqual(self.server.sendmail.call_count, 2)
+        from email import message_from_string
+        message = message_from_string(self.server.sendmail.call_args.args[2])
+        rendered = next(p for p in message.walk() if p.get_content_type() == 'text/html')
+        html = rendered.get_payload(decode=True).decode('utf-8')
+        self.assertIn('검토 보류 1건', html)
+        self.assertIn('사실·영향도 미확정', html)
+        self.assertNotIn(analysis['summary'], html)
         notice.assert_called_once()
         self.assertTrue(notice.call_args.kwargs['operational'])
         log = self.queue.get('filter-logs/'+self.job['job_id']+'.json')[0]
@@ -519,12 +526,12 @@ class DeliveryIntegrityRegression(unittest.TestCase):
         bridge.acknowledge(self.queue, self.job['job_id'])
         completed = self.queue.get(self.path)[0]
         self.assertEqual(completed['status'], 'completed')
-        self.assertTrue(completed['review_required'])
+        self.assertFalse(completed.get('review_required'))
         self.consume()
         self.assertEqual(self.queue.get(self.path)[0], completed)
-        self.server.sendmail.assert_not_called()
+        self.assertEqual(self.server.sendmail.call_count, 2)
 
-    def test_failed_review_only_completion_retry_does_not_mask_real_delivery(self):
+    def test_all_withheld_accepted_delivery_cannot_be_retried_after_state_write_failure(self):
         original_result = copy.deepcopy(self.result)
         analysis = next(iter(self.result['analyses'].values()))
         analysis.update(impact_score=4.5, impact_level='하',
@@ -543,18 +550,19 @@ class DeliveryIntegrityRegression(unittest.TestCase):
              self.assertRaisesRegex(RuntimeError, 'completion state write failed'):
             self.consume()
         pending = self.queue.get(self.path)[0]
-        self.assertEqual(pending['status'], 'pending')
-        self.assertEqual(pending['receipts'], {})
-        self.server.sendmail.assert_not_called()
+        self.assertEqual(pending['status'], 'sending')
+        self.assertEqual(list(pending['receipts'].values()), ['accepted', 'accepted'])
+        self.assertEqual(self.server.sendmail.call_count, 2)
 
-        # Re-review may replace the result while its original input remains bound.
+        # A changed result cannot authorize another SMTP attempt after acceptance.
         self.queue.files[result_path] = original_result
-        self.consume()
+        with self.assertRaisesRegex(RuntimeError, '미종결 전송'):
+            self.consume()
         state = self.queue.get(self.path)[0]
-        self.assertEqual(state['status'], 'delivery_complete')
+        self.assertEqual(state['status'], 'sending')
         self.assertEqual(self.server.sendmail.call_count, 2)
         self.assertEqual(list(state['receipts'].values()), ['accepted', 'accepted'])
-        self.assertIsNotNone(state['delivered_at'])
+        self.assertIsNone(state.get('delivered_at'))
         self.assertFalse(state.get('review_required'))
         self.assertFalse(state.get('no_delivery_required'))
         self.assertNotIn('delivery_skipped_reason', state)
@@ -577,6 +585,79 @@ class DeliveryIntegrityRegression(unittest.TestCase):
         with patch.object(bridge, 'seen_hash', return_value='changed'), self.assertRaises(RuntimeError):
             guard.mark_review_only()
         self.server.sendmail.assert_not_called()
+
+    def test_low_only_keeps_score_and_sends_to_regular_recipients(self):
+        analysis = next(iter(self.result['analyses'].values()))
+        analysis.update(impact_score=3.8, impact_level='하')
+        self.queue.files['results/'+self.job['job_id']+'.json'] = copy.deepcopy(self.result)
+        self.consume()
+        state = self.queue.get(self.path)[0]
+        self.assertEqual(list(state['receipts'].values()), ['accepted', 'accepted'])
+        self.assertEqual([c.args[1] for c in self.server.sendmail.call_args_list],
+                         [['group@example.invalid'], ['owner@example.invalid']])
+        self.assertEqual(analysis['impact_score'], 3.8)
+        self.assertEqual(analysis['impact_level'], '하')
+        from email import message_from_string
+        message = message_from_string(self.server.sendmail.call_args.args[2])
+        rendered = next(p for p in message.walk() if p.get_content_type() == 'text/html')
+        self.assertIn(analysis['summary'], rendered.get_payload(decode=True).decode('utf-8'))
+
+    def test_conflicting_event_is_status_only_while_independent_event_is_delivered(self):
+        from test_event_delivery import article
+        cards = [article('안심계좌', 'conflict-a', value='180만원'),
+                 article('안심계좌', 'conflict-b', value='365만원'),
+                 article('독립주문', 'independent', value='100만원')]
+        analyses = {}
+        for a in cards:
+            analysis = a.pop('analysis')
+            analysis.update(summary=a['description'], evidence_quote=a['description'],
+                            action_point='한도 조건을 비교한다. 이용 문의를 확인한다.',
+                            impact_tags={'위협유형':'기능경쟁', '고객영향':'이용편의'}, reviewed=True)
+            analyses[a['article_id']] = analysis
+        self.job['input'].update(raw_articles=copy.deepcopy(cards), items=cards,
+                                 event_contract_version=1, recent_events=[])
+        self.job['input_hash'] = bridge.digest(self.job['input'])
+        self.result.update(input_hash=self.job['input_hash'], analyses=analyses, withheld={},
+                           recent_events_reviewed=bridge.digest([]), classifications=[
+            {'article_id':a['article_id'], 'relevant':True, 'reason':'확정 기능 변경'} for a in cards])
+        self.queue = MemoryQueue(self.job, self.result)
+        self.consume()
+        log = self.queue.get('filter-logs/'+self.job['job_id']+'.json')[0]
+        self.assertEqual({e['article_id']:e['decision'] for e in log['entries']},
+                         {'conflict-a':'WITHHELD', 'conflict-b':'WITHHELD', 'independent':'SENT'})
+        saved = Path('seen_articles.json').read_text()
+        self.assertIn('independent', saved)
+        self.assertNotIn('conflict-a', saved)
+        self.assertNotIn('conflict-b', saved)
+        self.assertEqual(self.server.sendmail.call_count, 2)
+        bridge.acknowledge(self.queue, self.job['job_id'])
+        self.consume()
+        self.assertEqual(self.server.sendmail.call_count, 2)
+
+    def test_held_status_escapes_untrusted_text_without_rendering_analysis(self):
+        html = bot.build_email_html([], 1, 1,
+            withheld=[({'title':'<script>bad()</script>'}, '<img src=x onerror=bad()>')],
+            deferred_count=6)
+        self.assertIn('&lt;script&gt;', html)
+        self.assertIn('&lt;img', html)
+        self.assertNotIn('<script>', html)
+        self.assertNotIn('<img src=x', html)
+        self.assertIn('검토 보류 1건', html)
+        self.assertIn('분석 대기 6건', html)
+
+    def test_auxiliary_notice_failure_does_not_reopen_accepted_report(self):
+        article = self.job['input']['items'][0]
+        self.result.update(analyses={}, withheld={article['article_id']: '원문 확인 보류'})
+        self.queue.files['results/'+self.job['job_id']+'.json'] = copy.deepcopy(self.result)
+        with patch.object(bot, 'send_email_error', side_effect=RuntimeError('notice unavailable')):
+            self.consume()
+        state = self.queue.get(self.path)[0]
+        self.assertEqual(state['status'], 'delivery_complete')
+        self.assertEqual(list(state['receipts'].values()), ['accepted', 'accepted'])
+        self.assertIn({'stage':'owner_notice','error_type':'RuntimeError'}, state['diagnostic_errors'])
+        bridge.acknowledge(self.queue, self.job['job_id'])
+        self.consume()
+        self.assertEqual(self.server.sendmail.call_count, 2)
 
     def test_report_keeps_groups_and_executive_without_implicit_sender_then_ack_no_resend(self):
         from email import message_from_string

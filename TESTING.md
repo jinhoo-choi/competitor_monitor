@@ -45,13 +45,13 @@ python test_regress.py          # 오탐 N건 + 정상 N건 동시 검증
 
 통과 기준: **오탐 케이스는 교정, 정상 케이스는 무변화.**
 
-### STEP 3 — main 푸시
-```
-GitHub Contents API (Authorization 헤더 필수 — 없으면 rate limit으로 stale SHA 반환)
-대용량 페이로드는 JSON 파일로 작성 후  -d @file.json
-```
+### STEP 3 — 새 브랜치 PR
 
-### STEP 4 — TEST_MODE 실행 ★핵심
+2026-12-08 사용자 지시 이후 코드·운영 문서 변경은 기능 브랜치 PR까지만 작성한다. main 직접 푸시·PR 머지와 새 수집/운영 재실행은 하지 않는다. 기존 입력·정책·수신자·TTL·accepted/uncertain 보호를 유지한 오프라인 검증 결과를 PR에 적는다. 사용자 머지 승인 이후 자연 회차에서 실제 SMTP·이력/ACK를 확인한다.
+
+### STEP 4 — 별도 승인된 경우만 TEST_MODE 실행
+
+오프라인 회귀 완료가 운영 재실행 승인을 뜻하지 않는다. 별도 실행 승인이 없으면 이 단계와 다음 실수신 검수는 미실행으로 기록하고, 다음 자연 회차의 결과를 확인한다.
 **Actions → `[TEST] 인사이트봇 — 본인 발송 전용` → Run workflow**
 
 TEST_MODE 4중 방어:
