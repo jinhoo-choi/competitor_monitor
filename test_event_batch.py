@@ -48,6 +48,31 @@ class BatchEventTests(unittest.TestCase):
     def select(self, items, records=()):
         return select_event_cards(items, list(records), set(), NOW)
 
+    def test_delivery_isolates_conflicting_event_and_keeps_independent_card(self):
+        one = card('one', '안심계좌', '키움증권 안심계좌 만기는 180일이다.',
+                   [('만기', '180일')], '안심계좌')
+        two = card('two', '안심계좌', '키움증권 안심계좌 만기는 365일이다.',
+                   [('만기', '365일')], '안심계좌')
+        independent = card('independent', '새주문', '키움증권 새주문 지원시장은 미국이다.',
+                           [('지원시장', '미국')], '새주문')
+        holds = {}
+        selected = select_event_cards([one, two, independent], [], set(), NOW,
+                                      withheld_reasons=holds)
+        self.assertEqual([a['article_id'] for a in selected], ['independent'])
+        self.assertEqual(set(holds), {'one', 'two'})
+        self.assertTrue(all('수치 충돌' in reason for reason in holds.values()))
+        self.assertNotIn('_event_record', one)
+        self.assertNotIn('_event_record', two)
+
+    def test_delivery_isolates_invalid_article_metadata(self):
+        invalid, valid = fixture()[:2]
+        invalid['analysis']['event']['facts'][0]['value'] = '원문에 없는 값'
+        holds = {}
+        selected = select_event_cards([invalid, valid], [], set(), NOW,
+                                      withheld_reasons=holds)
+        self.assertEqual([a['article_id'] for a in selected], [valid['article_id']])
+        self.assertEqual(set(holds), {invalid['article_id']})
+
     def test_seven_articles_are_two_cards_for_all_5040_orders(self):
         expected = None
         for permutation in itertools.permutations(fixture()):

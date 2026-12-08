@@ -550,19 +550,27 @@ def _identity_record(article, analysis, event):
             "_identity_source": article_source(article)}
 
 
-def select_event_cards(articles, records, legacy_events, now):
+def select_event_cards(articles, records, legacy_events, now, *, withheld_reasons=None):
     """One card per proven event, assessed only against immutable sent history.
 
     Mutates only candidate article decision metadata. Never sends or saves.
     Contradictory same-batch numeric facts are withheld: publication time alone
     cannot prove the chronology of an underlying event.
+    The default remains strict. A caller supplying withheld_reasons opts into
+    recording article/group failures while retaining independent valid events.
     """
     entries = []
     for article in articles:
         analysis = article.get("analysis")
         if not analysis:
             continue
-        decision = assess_event(article, analysis, records, legacy_events, now)
+        try:
+            decision = assess_event(article, analysis, records, legacy_events, now)
+        except ValueError as error:
+            if withheld_reasons is None:
+                raise
+            withheld_reasons[article.get('article_id') or article.get('title', '')] = str(error)
+            continue
         article["_event_decision"] = {key: decision.get(key, "") for key in
                                      ("prior_sent_at", "novelty")}
         article["_event_decision"].update(matched_event_id=decision["event_id"],
@@ -574,24 +582,41 @@ def select_event_cards(articles, records, legacy_events, now):
     # Build witnessed links first; then reject contradictory transitive bridges.
     links = [(i, j) for i in range(len(entries)) for j in range(i)
              if same_event_identity(entries[i][2], entries[j][2])]
+    blocked = set()
+
+    def hold(group, reason):
+        if withheld_reasons is None:
+            raise ValueError(reason)
+        for i in group:
+            article = entries[i][0]
+            withheld_reasons[article.get('article_id') or article.get('title', '')] = reason
+            article['_event_decision']['dedup_reason'] = reason
+
     for i, j in sorted(links):
         left = next(g for g in groups if i in g)
         right = next(g for g in groups if j in g)
         if left is right:
             continue
         if any(_date_conflict(entries[a][2], entries[b][2]) for a in left for b in right):
-            raise ValueError("동일 회차 사건 날짜 충돌 — 발송 보류")
+            if withheld_reasons is None:
+                raise ValueError("동일 회차 사건 날짜 충돌 — 발송 보류")
+            blocked.update(left | right)
         left.update(right)
         groups.remove(right)
     selected = []
     for group in groups:
+        if group & blocked:
+            hold(group, "동일 회차 사건 날짜 충돌 — 해당 사건 보류")
+            continue
         historical_ids = {entries[i][1]["event_id"] for i in group if entries[i][1].get("prior_sent_at")}
         if len(historical_ids) > 1:
-            raise ValueError("동일 회차 사건 이력 ID 충돌 — 발송 보류")
+            hold(group, "동일 회차 사건 이력 ID 충돌 — 발송 보류")
+            continue
         if len({_subject(entries[i][2]["subject"]) for i in group}) > 1:
             if any(not _precise_shared_key(entries[i][2], entries[j][2])
                    for i in group for j in group):
-                raise ValueError("동일 회차 사건 키 충돌 — 발송 보류")
+                hold(group, "동일 회차 사건 키 충돌 — 발송 보류")
+                continue
         # An alias witness in another current article can resolve a history match.
         # Reassess novelty against that SENT baseline, never merely copy its ID.
         if historical_ids:
@@ -614,6 +639,7 @@ def select_event_cards(articles, records, legacy_events, now):
             continue
         # A key may be differently worded; only comparable numeric axes conflict.
         values, date_values = {}, {}
+        conflict = ''
         for i in eligible:
             for fact in entries[i][2].get("facts", []):
                 key = normalize_text(fact["key"])
@@ -624,8 +650,14 @@ def select_event_cards(articles, records, legacy_events, now):
                     date_values[key] = fact["value"]
                 if nums:
                     if key in values and values[key] != nums:
-                        raise ValueError("동일 회차 사건 수치 충돌 — 발송 보류: " + key)
+                        conflict = "동일 회차 사건 수치 충돌 — 발송 보류: " + key
+                        break
                     values[key] = nums
+            if conflict:
+                break
+        if conflict:
+            hold(group, conflict)
+            continue
         # Pick the most informative already-written card, stably across input order.
         winner = min(eligible, key=lambda i: (
             -float(entries[i][0]["analysis"].get("impact_score", 0)),

@@ -17,6 +17,7 @@ KIS 경쟁사 영향 탐지봇 v2
 
 import os, json, hashlib, smtplib, urllib.request, urllib.parse, re
 from datetime import datetime, timezone, timedelta
+from pathlib import Path
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from email.utils import formataddr, formatdate, make_msgid
@@ -1468,6 +1469,8 @@ def _card_low(art: dict) -> str:
     if _withhold_reason(art):
         return ""
     an      = art.get("analysis") or {}
+    from html import escape
+    summary = escape(an.get('summary', ''))
     link    = art.get("link","#") or "#"
     company = art.get("_company","")
     title   = art.get("title","")
@@ -1508,7 +1511,8 @@ def _card_low(art: dict) -> str:
         f'<a href="{link}" style="color:#444;text-decoration:none;font-family:Arial,sans-serif;">'
         f'{title[:42]}{"…" if len(title)>42 else ""}</a>'
         f'{threat_str}'
-        f'</p></td>'
+        f'</p><p style="margin:4px 0 0;font:11px Arial,sans-serif;'
+        f'line-height:1.6;color:#666;">{summary}</p></td>'
         f'<td style="width:52px;padding-left:8px;vertical-align:middle;white-space:nowrap;">'
         f'{score_str}</td>'
         f'</tr></table>'
@@ -1691,7 +1695,8 @@ def _card(art: dict) -> str:
     </td></tr>"""
 
 
-def build_email_html(analyzed: list[dict], raw_count: int, filtered_count: int) -> str:
+def build_email_html(analyzed: list[dict], raw_count: int, filtered_count: int,
+                     *, withheld=None, deferred_count=0) -> str:
     from collections import Counter
     analyzed = _executive_articles(analyzed)
     now_str = datetime.now(KST).strftime("%Y년 %m월 %d일 %H:%M KST")
@@ -1778,11 +1783,32 @@ def build_email_html(analyzed: list[dict], raw_count: int, filtered_count: int) 
               " / ".join(a.get('title','')[:30] for a in no_an))
 
     if not cards_html:
+        empty_text = ("검증을 마친 영향 기사는 없습니다. 아래 보류 항목을 확인해 주세요."
+                      if withheld else "오늘 탐지된 영향 기사가 없습니다.")
         cards_html = (
             '<tr><td style="padding:40px 16px;text-align:center;font-size:14px;color:#aaaaaa;'
             'font-family:Arial,sans-serif;background:#ffffff;border:1px solid #e0e0e0;">'
-            '오늘 탐지된 영향 기사가 없습니다.</td></tr>'
+            f'{empty_text}</td></tr>'
         )
+
+    # A withheld title is a review item, never an endorsed fact, score or event.
+    if withheld:
+        from html import escape
+        rows = "".join(
+            '<tr><td style="padding:10px 16px;background:#fff8e8;'
+            'font:12px Arial,sans-serif;line-height:1.7;word-break:break-word;">'
+            f'<strong>보류 · {escape(str(a.get("title", "제목 미확인"))[:160])}</strong><br>'
+            f'{escape(str(reason)[:120])}</td></tr>'
+            for a, reason in withheld
+        )
+        cards_html += (
+            '<tr><td style="padding:14px 16px 6px;background:#fff8e8;'
+            'font:13px Arial,sans-serif;"><strong>검토 보류 '
+            f'{len(withheld)}건</strong> — 사실·영향도 미확정, 탐지 건수에 미포함</td></tr>'
+            + rows
+        )
+    coverage = (f' · 검토 보류 {len(withheld or [])}건 · 분석 대기 {deferred_count}건'
+                if withheld or deferred_count else '')
 
     return f"""<!DOCTYPE html>
 <html lang="ko" xmlns="http://www.w3.org/1999/xhtml" xmlns:v="urn:schemas-microsoft-com:vml" xmlns:o="urn:schemas-microsoft-com:office:office">
@@ -1848,7 +1874,7 @@ def build_email_html(analyzed: list[dict], raw_count: int, filtered_count: int) 
                   font-family:Arial,sans-serif;letter-spacing:-0.3px;">인사이트봇</p>
         <p style="margin:7px 0 0;font-size:12px;color:#74c69d;font-family:Arial,sans-serif;">
           수집 {raw_count}건 &rarr; AI 선별 {filtered_count}건 &rarr;
-          <strong style="color:#d8f3dc;">영향 탐지 {len(analyzed)}건</strong>
+          <strong style="color:#d8f3dc;">영향 탐지 {len(analyzed)}건{coverage}</strong>
         </p>
       </td>
       <!--[if mso]><td width="180" valign="top" align="right" style="padding:20px 22px 10px;"><![endif]-->
@@ -2315,11 +2341,30 @@ def main(provider=None):
     finally:
         if _OPERATIONAL_NOTES and not DRY_RUN:
             # Best effort only; owner alert failure never resends an executive report.
-            send_email_error("임원 보고에서 보류한 분석이 있습니다.",
-                             "\n".join(dict.fromkeys(_OPERATIONAL_NOTES)), operational=True)
+            try:
+                send_email_error("임원 보고에서 보류한 분석이 있습니다.",
+                                 "\n".join(dict.fromkeys(_OPERATIONAL_NOTES)), operational=True)
+            except Exception as error:
+                # This is an auxiliary notice, not permission to resend a report.
+                print(f"  [WARN] 담당자 알림 실패: {type(error).__name__}")
+                if DELIVERY_GUARD is not None:
+                    DELIVERY_GUARD.note('owner_notice', error)
 
 
 def _run_main(provider=None):
+    regular_report = (getattr(provider, 'job', {}).get('mode') == 'production'
+                      and INSIGHT_ENGINE == 'subscription'
+                      and not TEST_MODE and not DRY_RUN)
+
+    def send_empty_report(raw_count, filtered_count):
+        if regular_report:
+            if DELIVERY_GUARD is not None:
+                DELIVERY_GUARD.history_plan = Path(SEEN_FILE).read_text(encoding='utf-8')
+            send_email(build_email_html([], raw_count, filtered_count), [], raw_count)
+        else:
+            subj = f"{TEST_PREFIX}[인사이트] {now_str} — 해당 기사 없음"
+            send_email_no_result(subj, build_empty_html())
+
     print(f"\n{'='*55}")
     print(f"KIS eBiz 인사이트봇 v3 | {datetime.now(KST).strftime('%Y-%m-%d %H:%M KST')}")
     print(f"{'='*55}")
@@ -2339,9 +2384,9 @@ def _run_main(provider=None):
 
     if not raw:
         print("  신규 뉴스 없음.")
-        subj = f"✅ [인사이트] {now_str} — 신규 뉴스 없음"
-        send_email_no_result(subj, build_empty_html())
-        save_seen(seen)
+        send_empty_report(0, 0)
+        if not regular_report:
+            save_seen(seen)
         return
 
     # ── 2) 하드필터
@@ -2351,9 +2396,12 @@ def _run_main(provider=None):
 
     if not articles:
         print("  하드필터 이후 기사 없음. 종료.")
-        if DELIVERY_GUARD is not None:
+        if regular_report:
+            send_empty_report(len(raw), 0)
+        elif DELIVERY_GUARD is not None:
             DELIVERY_GUARD.change(lambda job: job.update(no_delivery_required=True))
-        save_seen(seen)
+        if not regular_report:
+            save_seen(seen)
         save_filter_log([], hard_excluded, [], [], analysis_limited=[])
         return
 
@@ -2370,9 +2418,9 @@ def _run_main(provider=None):
 
     if not relevant:
         print("  한투 영향 기사 없음.")
-        subj = f"{TEST_PREFIX}[인사이트] {now_str} — 해당 기사 없음"
-        send_email_no_result(subj, build_empty_html())
-        save_seen(seen)
+        send_empty_report(len(raw), 0)
+        if not regular_report:
+            save_seen(seen)
         save_filter_log(articles, hard_excluded, [], [], analysis_limited=[])
         return
 
@@ -2469,7 +2517,8 @@ def _run_main(provider=None):
     # Pending cards must never masquerade as earlier deliveries.
     staged = list(analyzed)
     analyzed = select_event_cards(staged, sent_records,
-                                  seen.get("events", set()), decision_now)
+                                  seen.get("events", set()), decision_now,
+                                  **({'withheld_reasons': withheld_reasons} if regular_report else {}))
     decisions = {article_decision_key(a): a.get("_event_decision") for a in staged}
     # analyze_article can return a new dict; retain decisions for filter logging.
     for source in relevant:
@@ -2479,9 +2528,12 @@ def _run_main(provider=None):
 
     analyzed = finalize_event_cards(analyzed, preserve_grades=provider is not None)
 
-    # Incomplete coverage is not a clean no-result report. Keep the run owner-only
-    # and leave dedup state untouched so withheld articles can be reconsidered.
-    if not analyzed and _OPERATIONAL_NOTES:
+    report_holds = [(a, withheld_reasons[article_decision_key(a)])
+                    for a in relevant if article_decision_key(a) in withheld_reasons]
+
+    # Legacy verification/API keep owner-only handling. Production instead shows
+    # review items in the regular report without marking withheld facts seen.
+    if not regular_report and not analyzed and _OPERATIONAL_NOTES:
         print("  분석 보류 — 담당자 알림만 발송; 처리 이력 유지")
         save_filter_log(articles, hard_excluded, ai_filtered_list, [], withheld_reasons,
                         analysis_limited=analysis_limited)
@@ -2498,15 +2550,20 @@ def _run_main(provider=None):
     new_title_norms = [_normalize_title(a.get("title", "")) for a in analyzed]
     new_desc_norms = [_normalize_title(a.get("description", "")) for a in analyzed]
     if DELIVERY_GUARD is not None and not TEST_MODE:
-        DELIVERY_GUARD.history_plan = build_seen_snapshot(seen, sent_urls=sent_urls,
+        DELIVERY_GUARD.history_plan = (build_seen_snapshot(seen, sent_urls=sent_urls,
             new_title_norms=new_title_norms, new_desc_norms=new_desc_norms, new_events=new_events,
-            new_event_records=new_event_records)
+            new_event_records=new_event_records) if analyzed
+            else Path(SEEN_FILE).read_text(encoding='utf-8'))
 
     # ── 6) 저장 및 발송
     print(f"\n[6/6] 메일 발송 중...")
-    html = build_email_html(analyzed, len(raw), len(relevant))
+    html = build_email_html(analyzed, len(raw), len(relevant),
+                           **({'withheld': report_holds, 'deferred_count': len(analysis_limited)}
+                              if regular_report else {}))
 
-    if not analyzed:
+    if regular_report:
+        send_email(html, analyzed, len(raw))
+    elif not analyzed:
         # 탐지 기사 없으면 담당자에게만 발송
         subj = f"{TEST_PREFIX}[인사이트] {now_str} — 해당 기사 없음"
         send_email_no_result(subj, html)
@@ -2520,9 +2577,10 @@ def _run_main(provider=None):
         else:
             send_email(html, analyzed, len(raw))
 
-    save_seen(seen, sent_urls=sent_urls,
-              new_title_norms=new_title_norms, new_desc_norms=new_desc_norms,
-              new_events=new_events, new_event_records=new_event_records)
+    if analyzed or not regular_report:
+        save_seen(seen, sent_urls=sent_urls,
+                  new_title_norms=new_title_norms, new_desc_norms=new_desc_norms,
+                  new_events=new_events, new_event_records=new_event_records)
 
     # ── seen_articles.json 상태 출력 (캐시 저장 확인용)
     try:
