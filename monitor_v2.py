@@ -1695,8 +1695,7 @@ def _card(art: dict) -> str:
     </td></tr>"""
 
 
-def build_email_html(analyzed: list[dict], raw_count: int, filtered_count: int,
-                     *, withheld=None, deferred_count=0) -> str:
+def build_email_html(analyzed: list[dict], raw_count: int, filtered_count: int) -> str:
     from collections import Counter
     analyzed = _executive_articles(analyzed)
     now_str = datetime.now(KST).strftime("%Y년 %m월 %d일 %H:%M KST")
@@ -1783,32 +1782,14 @@ def build_email_html(analyzed: list[dict], raw_count: int, filtered_count: int,
               " / ".join(a.get('title','')[:30] for a in no_an))
 
     if not cards_html:
-        empty_text = ("검증을 마친 영향 기사는 없습니다. 아래 보류 항목을 확인해 주세요."
-                      if withheld else "오늘 탐지된 영향 기사가 없습니다.")
+        empty_text = "오늘 탐지된 영향 기사가 없습니다."
         cards_html = (
             '<tr><td style="padding:40px 16px;text-align:center;font-size:14px;color:#aaaaaa;'
             'font-family:Arial,sans-serif;background:#ffffff;border:1px solid #e0e0e0;">'
             f'{empty_text}</td></tr>'
         )
 
-    # A withheld title is a review item, never an endorsed fact, score or event.
-    if withheld:
-        from html import escape
-        rows = "".join(
-            '<tr><td style="padding:10px 16px;background:#fff8e8;'
-            'font:12px Arial,sans-serif;line-height:1.7;word-break:break-word;">'
-            f'<strong>보류 · {escape(str(a.get("title", "제목 미확인"))[:160])}</strong><br>'
-            f'{escape(str(reason)[:120])}</td></tr>'
-            for a, reason in withheld
-        )
-        cards_html += (
-            '<tr><td style="padding:14px 16px 6px;background:#fff8e8;'
-            'font:13px Arial,sans-serif;"><strong>검토 보류 '
-            f'{len(withheld)}건</strong> — 사실·영향도 미확정, 탐지 건수에 미포함</td></tr>'
-            + rows
-        )
-    coverage = (f' · 검토 보류 {len(withheld or [])}건 · 분석 대기 {deferred_count}건'
-                if withheld or deferred_count else '')
+    # Review titles/reasons belong exclusively to the owner notice and private log.
 
     return f"""<!DOCTYPE html>
 <html lang="ko" xmlns="http://www.w3.org/1999/xhtml" xmlns:v="urn:schemas-microsoft-com:vml" xmlns:o="urn:schemas-microsoft-com:office:office">
@@ -1874,7 +1855,7 @@ def build_email_html(analyzed: list[dict], raw_count: int, filtered_count: int,
                   font-family:Arial,sans-serif;letter-spacing:-0.3px;">인사이트봇</p>
         <p style="margin:7px 0 0;font-size:12px;color:#74c69d;font-family:Arial,sans-serif;">
           수집 {raw_count}건 &rarr; AI 선별 {filtered_count}건 &rarr;
-          <strong style="color:#d8f3dc;">영향 탐지 {len(analyzed)}건{coverage}</strong>
+          <strong style="color:#d8f3dc;">영향 탐지 {len(analyzed)}건</strong>
         </p>
       </td>
       <!--[if mso]><td width="180" valign="top" align="right" style="padding:20px 22px 10px;"><![endif]-->
@@ -2352,18 +2333,16 @@ def main(provider=None):
 
 
 def _run_main(provider=None):
-    regular_report = (getattr(provider, 'job', {}).get('mode') == 'production'
+    subscription_production = (getattr(provider, 'job', {}).get('mode') == 'production'
                       and INSIGHT_ENGINE == 'subscription'
                       and not TEST_MODE and not DRY_RUN)
 
     def send_empty_report(raw_count, filtered_count):
-        if regular_report:
-            if DELIVERY_GUARD is not None:
-                DELIVERY_GUARD.history_plan = Path(SEEN_FILE).read_text(encoding='utf-8')
-            send_email(build_email_html([], raw_count, filtered_count), [], raw_count)
-        else:
-            subj = f"{TEST_PREFIX}[인사이트] {now_str} — 해당 기사 없음"
-            send_email_no_result(subj, build_empty_html())
+        # Empty/low-only reports retain the pre-PR30 owner-only route.
+        if subscription_production and DELIVERY_GUARD is not None:
+            DELIVERY_GUARD.history_plan = Path(SEEN_FILE).read_text(encoding='utf-8')
+        subj = f"{TEST_PREFIX}[인사이트] {now_str} — 해당 기사 없음"
+        send_email_no_result(subj, build_empty_html())
 
     print(f"\n{'='*55}")
     print(f"KIS eBiz 인사이트봇 v3 | {datetime.now(KST).strftime('%Y-%m-%d %H:%M KST')}")
@@ -2385,7 +2364,7 @@ def _run_main(provider=None):
     if not raw:
         print("  신규 뉴스 없음.")
         send_empty_report(0, 0)
-        if not regular_report:
+        if not subscription_production:
             save_seen(seen)
         return
 
@@ -2396,11 +2375,11 @@ def _run_main(provider=None):
 
     if not articles:
         print("  하드필터 이후 기사 없음. 종료.")
-        if regular_report:
+        if subscription_production:
             send_empty_report(len(raw), 0)
         elif DELIVERY_GUARD is not None:
             DELIVERY_GUARD.change(lambda job: job.update(no_delivery_required=True))
-        if not regular_report:
+        if not subscription_production:
             save_seen(seen)
         save_filter_log([], hard_excluded, [], [], analysis_limited=[])
         return
@@ -2419,7 +2398,7 @@ def _run_main(provider=None):
     if not relevant:
         print("  한투 영향 기사 없음.")
         send_empty_report(len(raw), 0)
-        if not regular_report:
+        if not subscription_production:
             save_seen(seen)
         save_filter_log(articles, hard_excluded, [], [], analysis_limited=[])
         return
@@ -2518,22 +2497,26 @@ def _run_main(provider=None):
     staged = list(analyzed)
     analyzed = select_event_cards(staged, sent_records,
                                   seen.get("events", set()), decision_now,
-                                  **({'withheld_reasons': withheld_reasons} if regular_report else {}))
+                                  **({'withheld_reasons': withheld_reasons} if subscription_production else {}))
     decisions = {article_decision_key(a): a.get("_event_decision") for a in staged}
     # analyze_article can return a new dict; retain decisions for filter logging.
     for source in relevant:
         key = article_decision_key(source)
         if decisions.get(key):
             source["_event_decision"] = decisions[key]
+        # Batch event conflicts also need the owner-only title/reason notice.
+        if key in withheld_reasons:
+            note = withheld_reasons[key] + ": " + source.get("title", "")[:160]
+            if source.get("article_id"):
+                note += f" [기사 ID: {source['article_id']}]"
+            if note not in _OPERATIONAL_NOTES:
+                _OPERATIONAL_NOTES.append(note)
 
     analyzed = finalize_event_cards(analyzed, preserve_grades=provider is not None)
 
-    report_holds = [(a, withheld_reasons[article_decision_key(a)])
-                    for a in relevant if article_decision_key(a) in withheld_reasons]
-
-    # Legacy verification/API keep owner-only handling. Production instead shows
-    # review items in the regular report without marking withheld facts seen.
-    if not regular_report and not analyzed and _OPERATIONAL_NOTES:
+    # Withheld-only runs use the separate owner review notice in main's finally.
+    # Never reserve executive SMTP receipts or mark withheld facts seen.
+    if not analyzed and _OPERATIONAL_NOTES:
         print("  분석 보류 — 담당자 알림만 발송; 처리 이력 유지")
         save_filter_log(articles, hard_excluded, ai_filtered_list, [], withheld_reasons,
                         analysis_limited=analysis_limited)
@@ -2557,19 +2540,14 @@ def _run_main(provider=None):
 
     # ── 6) 저장 및 발송
     print(f"\n[6/6] 메일 발송 중...")
-    html = build_email_html(analyzed, len(raw), len(relevant),
-                           **({'withheld': report_holds, 'deferred_count': len(analysis_limited)}
-                              if regular_report else {}))
+    html = build_email_html(analyzed, len(raw), len(relevant))
 
-    if regular_report:
-        send_email(html, analyzed, len(raw))
-    elif not analyzed:
-        # 탐지 기사 없으면 담당자에게만 발송
+    if not analyzed:
         subj = f"{TEST_PREFIX}[인사이트] {now_str} — 해당 기사 없음"
         send_email_no_result(subj, html)
     else:
         levels = {a["analysis"].get("impact_level") for a in analyzed if a.get("analysis")}
-        if levels <= {"하"}:
+        if not levels.intersection({"상", "중"}):
             # 탐지됐지만 전부 '하' 등급뿐이면 전체발송 대신 담당자에게만 발송
             subj = f"{TEST_PREFIX}[인사이트] {now_str} — 영향도 낮음(하)만 탐지"
             send_email_no_result(subj, html)
@@ -2577,7 +2555,7 @@ def _run_main(provider=None):
         else:
             send_email(html, analyzed, len(raw))
 
-    if analyzed or not regular_report:
+    if analyzed or not subscription_production:
         save_seen(seen, sent_urls=sent_urls,
                   new_title_norms=new_title_norms, new_desc_norms=new_desc_norms,
                   new_events=new_events, new_event_records=new_event_records)
@@ -2616,4 +2594,3 @@ if __name__ == "__main__":
         except Exception as _me:
             print(f"오류 메일 발송 실패: {_me}")
         raise
-
