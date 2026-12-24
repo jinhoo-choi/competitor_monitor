@@ -9,7 +9,7 @@ import json
 import re
 import unicodedata
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal
+from decimal import Decimal, localcontext
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 RETENTION = timedelta(days=7)
@@ -170,13 +170,34 @@ def _literal_fact_present(value, quote):
     return re.search(pattern, quote) is not None
 
 
+_WON_POWERS = {"천": 3, "만": 4, "억": 8, "조": 12}
+_NUMBER_UNIT = re.compile(
+    r"([+\-]?(?:\d{1,3}(?:,\d{3})+(?!\d)|\d+)(?:\.\d+)?)\s*"
+    r"(?:([천만억조])\s*)?(원|명|건|좌|개|%|년|월|일|달러)?"
+)
+
+
+def _normalized_number(number, scale, unit):
+    # A bare multiplier can qualify people, dollars, etc. Only scale explicit won.
+    with localcontext() as ctx:
+        ctx.prec = max(ctx.prec, len(number))
+        amount = Decimal(number.replace(",", ""))
+        if scale and unit == "원":
+            amount = amount.scaleb(_WON_POWERS[scale])
+            scale = ""
+        return str(amount.normalize()) + scale + unit
+
+
 def _numbers(value):
     """Canonical numbers WITH units/signs: 5.0%=5%, 100명 != 100만원."""
-    result = set()
-    for number, unit in re.findall(r"([+\-]?\d+(?:\.\d+)?)\s*(억원|만원|천원|조원|억|만|조|천|원|명|건|좌|개|%|년|월|일|달러)?",
-                                   value.replace(",", "").replace("−", "-")):
-        result.add(str(Decimal(number).normalize()) + (unit or ""))
-    return result
+    return {_normalized_number(number, scale, unit)
+            for number, scale, unit in _NUMBER_UNIT.findall(value.replace("−", "-"))}
+
+
+def _reported_number(token):
+    # Older records contain Decimal.normalize() tokens such as "1E+1만원".
+    match = re.fullmatch(r"([+\-]?\d+(?:\.\d+)?(?:E[+\-]?\d+)?)([천만억조])(원)", token)
+    return _normalized_number(*match.groups()) if match else token
 
 
 def _stage_evidence(event):
@@ -233,7 +254,7 @@ def _fact_numbers(key, value):
 def _fact_changes(event, prior):
     old = {normalize_text(f["key"]): f["value"] for f in prior.get("facts", [])}
     all_old = {_literal(v) for v in old.values()}
-    reported = set(prior.get("reported_values", []))
+    reported = {_reported_number(token) for token in prior.get("reported_values", [])}
     changes, history = [], _fact_history(prior)
     for fact in event["facts"]:
         key, value = normalize_text(fact["key"]), fact["value"]

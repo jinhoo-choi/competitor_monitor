@@ -146,6 +146,52 @@ class BatchEventTests(unittest.TestCase):
         reversal = card("reversal", "한빛행사", "키움증권 한빛행사 참여기업을 다시 4곳으로 변경했다.", [("참여기업", "4곳")], "행사")
         self.assertEqual(len(self.select([reversal], [prior])), 1)
 
+    def test_won_aliases_merge_and_do_not_create_updates(self):
+        for key, variants in (
+                ("수신목표", ("7000억 원", "7000억원", "7,000 억 원", "700,000,000,000원")),
+                ("내년수신목표", ("2조원", "2조 원", "20,000억원", "2,000,000,000,000원")),
+                ("최소청약금", ("10만원", "10만 원", "100,000원", "10 만 원",
+                           "100천원", "100 천 원", "0.001억 원")),
+                ("한도", ("1.25억 원", "12,500만원", "125,000,000원"))):
+            with self.subTest(key=key):
+                items = [card(str(i), "한빛상품", f"키움증권 한빛상품 {key}은 {v}이다.",
+                              [(key, v)], "한빛상품") for i, v in enumerate(variants)]
+                holds = {}
+                selected = select_event_cards(copy.deepcopy(items), [], set(), NOW,
+                                              withheld_reasons=holds)
+                self.assertEqual(holds, {})
+                self.assertEqual(len(selected), 1)
+                prior = selected[0]["_event_record"]
+                self.assertEqual(prior["facts"], items[0]["analysis"]["event"]["facts"])
+                for other in items[1:]:
+                    other["analysis"]["event"].update(novelty="update", matched_event_id=prior["event_id"])
+                    self.assertEqual(self.select([other], [prior]), [])
+
+    def test_real_numeric_differences_hold_the_group(self):
+        for first, second in (("10만 원", "20만 원"), ("7000억 원", "7조 원"),
+                              ("10만원", "100만원"), ("100명", "100만원"),
+                              ("5%", "-5%"), ("+5%", "−5%"), ("100원", "100달러"),
+                              ("10만 명", "10만 달러"), ("10만", "10만원"),
+                              ("100명", "100건"), ("100좌", "100개"),
+                              ("1일", "1월"), ("1월", "1년")):
+            with self.subTest(first=first, second=second):
+                one = article("한빛상품", "one", first)
+                two = article("한빛상품", "two", second)
+                holds = {}
+                self.assertEqual(select_event_cards([one, two], [], set(), NOW,
+                                                    withheld_reasons=holds), [])
+                self.assertEqual(set(holds), {"one", "two"})
+                self.assertTrue(all("수치 충돌" in reason for reason in holds.values()))
+
+    def test_prior_won_tokens_still_cover_a_new_fact_key(self):
+        one = article("한빛상품", "one", "10만원")
+        prior = assess_event(one, one["analysis"], [], set(), NOW - timedelta(hours=1))["record"]
+        prior["reported_values"] = ["1E+1만원"]  # Stored before won normalization.
+        for value, expected in (("100,000원", 0), ("200,000원", 1)):
+            other = article("한빛상품", "other", value, novelty="update", matched=prior["event_id"])
+            other["analysis"]["event"]["facts"][0]["key"] = "한도금액"
+            self.assertEqual(len(self.select([other], [prior])), expected)
+
     def test_nominal_maturity_aliases_are_one_card_and_not_later_updates(self):
         for first, second in itertools.permutations(("365일", "1년", "12개월"), 2):
             with self.subTest(first=first, second=second):
