@@ -980,7 +980,7 @@ def _crawl_keyword(args: tuple) -> tuple:
     items = fetch_naver_news(kw, display=display)
     return source_type, company, items
 
-def collect_articles(seen: dict) -> list[dict]:
+def collect_articles(seen: dict, *, stats=None) -> list[dict]:
     """병렬 크롤링: 정밀(8개사) + 광범위(전체 증권사)"""
     from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -992,12 +992,14 @@ def collect_articles(seen: dict) -> list[dict]:
         tasks.append(("broad", "미확인", kw, display))
 
     results, targeted_cnt, broad_cnt = [], 0, 0
+    upstream_count = 0
 
     with ThreadPoolExecutor(max_workers=3) as ex:  # 429 방지 — 3으로 축소
         futures = {ex.submit(_crawl_keyword, t): t for t in tasks}
         for future in as_completed(futures):
             try:
                 source_type, company, items = future.result()
+                upstream_count += len(items)
                 for art in items:
                     # ── 24시간 필터
                     if not _is_within_cutoff(art.get("pubDate","")):
@@ -1024,6 +1026,8 @@ def collect_articles(seen: dict) -> list[dict]:
             except Exception as e:
                 print(f"  [WARN] 크롤링 오류: {e}")
 
+    if stats is not None:
+        stats["upstream_count"] = upstream_count
     print(f"  → 정밀 {targeted_cnt}건 / 광범위 {broad_cnt}건 수집")
     return results
 
@@ -1315,7 +1319,7 @@ JSON only, 다른 텍스트 없이:
             # (실사례 7/23: "한국투자증권, 네이버페이서 연금 상담" 기사가 "미확인" 라벨로
             # 카드에 그대로 노출됨 — 라벨만 지우지 말고 기사 자체를 제외해야 함)
             print(f"    [자사기사 제외] {art.get('title','')[:40]} (company_name={extracted})")
-            return {**art, "analysis": None}
+            return {**art, "analysis": None, "_attribution_excluded": True}
         if extracted and extracted != "-":
             art["_company"] = extracted
 
@@ -1343,12 +1347,12 @@ JSON only, 다른 텍스트 없이:
                 # (company_name 자체는 올바르나 기사 주체가 아닌 경우 — 주관사·중개 등)
                 if is_incidental_mention(extracted, _title, _btext):
                     print(f"    [부수언급 드롭] {extracted} 조연 등장 | {_title[:45]}")
-                    return {**art, "analysis": None}
+                    return {**art, "analysis": None, "_attribution_excluded": True}
             if not _ok:
                 _rescued = find_securities_in_text(_title) or find_securities_in_text(_btext)
                 if _rescued and is_incidental_mention(_rescued, _title, _btext):
                     print(f"    [부수언급 드롭] {_rescued} 조연 등장 | {_title[:45]}")
-                    return {**art, "analysis": None}
+                    return {**art, "analysis": None, "_attribution_excluded": True}
                 if _rescued:
                     # 복수 증권사 기사(예: "삼성증권 청신호…메리츠증권 답보")에서 AI가 회사명을
                     # 잘못 잡은 케이스 — 제목 우선순위로 교정하고 점수는 그대로 유지한다.
@@ -1364,7 +1368,7 @@ JSON only, 다른 텍스트 없이:
                     extracted = _rescued
                 else:
                     print(f"    [비증권 주체 드롭] {_why} | {_title[:45]}")
-                    return {**art, "analysis": None}
+                    return {**art, "analysis": None, "_attribution_excluded": True}
 
         # Keep the article's event date, never replace it with processing month.
         event_key = analysis.get("event_key", "").strip()
@@ -1414,6 +1418,8 @@ JSON only, 다른 텍스트 없이:
         return {**art, "analysis": analysis}
     except Exception as e:
         _ai_fail_count += 1
+        if external_analysis is None and _ai_fail_count == MAX_AI_FAILS:
+            _OPERATIONAL_NOTES.append(f"기사 분석 {MAX_AI_FAILS}회 연속 실패로 분석 중단")
         print(f"  [WARN] 2차 분석 오류 ({_ai_fail_count}/{MAX_AI_FAILS}): {e}")
         if external_analysis is not None:
             raise RuntimeError("구독 분석 결과의 규칙 검증 실패") from e
@@ -1443,7 +1449,7 @@ _OPERATIONAL_MARKERS = ("[본문 미수집]", "[유사기사 참고]", "[분석 
 def _withhold_reason(article):
     analysis = article.get("analysis")
     if not analysis:
-        return "분석 실패"
+        return "경쟁사 귀속 확인 불가" if article.get("_attribution_excluded") else "분석 실패"
     if article.get("_body_failed") or article.get("_body_from_similar"):
         return "원문 확인 미완료"
     def contains_marker(value):
@@ -1457,6 +1463,32 @@ def _withhold_reason(article):
     if contains_marker(analysis):
         return "분석 운영 유의문구 포함"
     return ""
+
+
+def _hold_footer(reasons):
+    """고정 분류와 건수만 표시한다. 보류 원문·제목·ID는 비공개 로그에 남긴다."""
+    from collections import Counter
+    if not reasons or TEST_MODE or DRY_RUN:
+        return ""
+    categories = (
+        ("귀속 확인", ("귀속", "주체", "회사명", "증권사명")),
+        ("본문 확인", ("본문", "절단", "잘림", "원문 확인")),
+        ("사건 확인", ("사건", "충돌")),
+        ("근거 확인", ("인용", "근거", "출처")),
+    )
+    counts = Counter()
+    for reason in reasons.values():
+        category = next((name for name, terms in categories
+                         if any(term in reason for term in terms)), "기타 검증")
+        counts[category] += 1
+    detail = " · ".join(f"{name} {count}건" for name, count in counts.items())
+    return (f'<p style="font-size:12px;color:#666;text-align:center">'
+            f'담당자 전용 · 검토 보류 {len(reasons)}건 ({detail})</p>')
+
+
+def _owner_html(html, footer):
+    body, end, tail = html.rpartition("</body>")
+    return body + footer + end + tail if end else html + footer
 
 
 def _executive_articles(articles):
@@ -1749,7 +1781,7 @@ def build_email_html(analyzed: list[dict], raw_count: int, filtered_count: int) 
                 f'line-height:1.6;word-break:keep-all;">{one_line}</p>'
             )
         except Exception:
-            _OPERATIONAL_NOTES.append("헤더 요약 생성 보류")
+            print("  [WARN] 선택 헤더 요약 생략")
 
 
     # ① 영향도 하 리스트 카드 생성
@@ -1940,8 +1972,8 @@ def _addr_header(addr: str) -> str:
     """임의 주소에 봇 표시명을 씌운 헤더 — To 전용(본인 고정 주소에만 사용)."""
     return formataddr((str(Header(_sanitize_header_text(SENDER_NAME), "utf-8")), addr))
 
-def _send_one(subject: str, html: str, addr: str, *, to=None, cc=None) -> dict:
-    """수신자 1명에게 개별 발송. 실패 시 재시도(최대3), 최종 실패 시 {addr:(code,msg)} 반환."""
+def _send_one(subject: str, html: str, addr: str, *, to=None, cc=None, owner_copy=False) -> dict:
+    """수신자별 SMTP 제출. 정규 영수증과 담당자 사본은 접수 불확실 시 재시도하지 않는다."""
     import time as _time
     msg = MIMEMultipart("alternative")
     msg["Subject"]    = _sanitize_header_text(subject)
@@ -1952,7 +1984,15 @@ def _send_one(subject: str, html: str, addr: str, *, to=None, cc=None) -> dict:
     msg["Date"]       = formatdate(localtime=True)
     msg["Message-ID"] = make_msgid(domain="gmail.com")
     msg.attach(MIMEText(html, "html", "utf-8"))
-    if DELIVERY_GUARD is not None and not DELIVERY_GUARD.before(addr):
+    # An auxiliary owner copy has its own once-only reservation, never a report receipt.
+    guard = DELIVERY_GUARD
+    if owner_copy:
+        if addr != OPERATIONAL_OWNER or to or cc or TEST_MODE or DRY_RUN or not _valid_owner():
+            raise ValueError("담당자 사본 발송 대상 오류")
+        if guard is not None:
+            guard.reserve_owner_copy(addr)
+        guard = None
+    if guard is not None and not guard.before(addr):
         return {}  # 이전 서버 접수가 영구 기록된 수신자는 재발송하지 않음
 
     for attempt in range(3):
@@ -1962,9 +2002,9 @@ def _send_one(subject: str, html: str, addr: str, *, to=None, cc=None) -> dict:
                 server.ehlo()
                 server.login(GMAIL_USER, GMAIL_APP_PASSWORD)
                 refused = server.sendmail(GMAIL_USER, [addr], msg.as_string())
-                if DELIVERY_GUARD is not None:
-                    DELIVERY_GUARD.after(addr, 'rejected' if refused else 'accepted',
-                                         message_id=msg['Message-ID'])
+                if guard is not None:
+                    guard.after(addr, 'rejected' if refused else 'accepted',
+                                message_id=msg['Message-ID'])
                 receipt_recorded=True
             if refused:
                 print(f"  ⚠️ [SMTP 거부] {addr}: {refused.get(addr)}")
@@ -1972,21 +2012,23 @@ def _send_one(subject: str, html: str, addr: str, *, to=None, cc=None) -> dict:
             return {}
         except Exception as e:
             if receipt_recorded:
-                if DELIVERY_GUARD is not None:
-                    DELIVERY_GUARD.note('smtp_cleanup',e)
+                if guard is not None:
+                    guard.note('smtp_cleanup',e)
                 print('  [SMTP 정리 오류] DATA 결과와 접수 기록 보존; 재전송 없음')
                 return refused
             if isinstance(e,smtplib.SMTPRecipientsRefused):
-                if DELIVERY_GUARD is not None:
-                    DELIVERY_GUARD.after(addr,'rejected',message_id=msg['Message-ID'])
+                if guard is not None:
+                    guard.after(addr,'rejected',message_id=msg['Message-ID'])
                 return e.recipients
             if isinstance(e,smtplib.SMTPAuthenticationError):
-                if DELIVERY_GUARD is not None:
-                    DELIVERY_GUARD.after(addr,'rejected',message_id=msg['Message-ID'])
+                if guard is not None:
+                    guard.after(addr,'rejected',message_id=msg['Message-ID'])
                 raise
-            if DELIVERY_GUARD is not None:
-                DELIVERY_GUARD.after(addr, "uncertain")
+            if guard is not None:
+                guard.after(addr, "uncertain")
                 raise RuntimeError("SMTP 전송 상태 미확인 — 자동 재전송 금지") from e
+            if owner_copy:
+                raise  # DATA 접수 여부가 불확실한 사본은 자동 재시도하지 않는다.
             wait = 10 * (2 ** attempt)
             print(f"  [WARN] {addr} 발송 오류 ({attempt+1}/3): {e} — {wait}초 후 재시도")
             if attempt < 2:
@@ -1994,7 +2036,7 @@ def _send_one(subject: str, html: str, addr: str, *, to=None, cc=None) -> dict:
             else:
                 return {addr: (0, str(e))}
 
-def _smtp_send(subject: str, html: str, to: list[str], cc: list[str] = None, *, copy_sender=True) -> dict:
+def _smtp_send(subject: str, html: str, to: list[str], cc: list[str] = None, *, copy_sender=True, owner_footer="") -> dict:
     """정상 보고의 To/Cc를 표시하고 수신자별 SMTP·영수증은 분리한다.
 
     본인 검수와 상태·오류 알림은 기존 개별 To 헤더를 유지한다.
@@ -2024,7 +2066,8 @@ def _smtp_send(subject: str, html: str, to: list[str], cc: list[str] = None, *, 
     for addr in targets:
         headers = {"to": list(dict.fromkeys(to)),
                    "cc": [a for a in dict.fromkeys(cc or []) if a not in to]} if not copy_sender and not TEST_MODE else {}
-        refused = _send_one(subject, html, addr, **headers)
+        body = _owner_html(html, owner_footer) if owner_footer and addr == OPERATIONAL_OWNER else html
+        refused = _send_one(subject, body, addr, **headers)
         all_refused.update(refused)
 
     if all_refused:
@@ -2035,31 +2078,56 @@ def _smtp_send(subject: str, html: str, to: list[str], cc: list[str] = None, *, 
     print(f"  [SMTP] 서버 접수 {len(targets) - len(all_refused)}/{len(targets)}명")
     return all_refused
 
-def send_email(html: str, analyzed: list[dict], raw_count: int):
+def send_email(html: str, analyzed: list[dict], raw_count: int, owner_footer=""):
     now_str = datetime.now(KST).strftime("%m월 %d일 %H시")
     subject = f"{TEST_PREFIX}[인사이트] {now_str} 기준"
     cc = RECIPIENTS_CC if RECIPIENTS_CC else None
-    refused = _smtp_send(subject, html, RECIPIENTS_ALL, cc, copy_sender=False)
-    if refused:
+    refused = _smtp_send(subject, html, RECIPIENTS_ALL, cc, copy_sender=False,
+                         owner_footer=owner_footer)
+    if refused and DELIVERY_GUARD is None:  # 구독 경로는 require_complete 실패로 한 번만 통지
         _OPERATIONAL_NOTES.append("일부 수신자 SMTP 접수 실패: " + str(len(refused)) + "건")
-    print(f"  ✅ 발송 완료 | {subject}")
+    if not refused:
+        print(f"  ✅ 발송 완료 | {subject}")
+        if owner_footer and OPERATIONAL_OWNER not in RECIPIENTS_ALL + (cc or []):
+            return subject
 
-def send_email_no_result(subject: str, html: str):
+def send_email_no_result(subject: str, html: str, owner_footer=""):
     """결과 없음·하 등급 메일. 담당자 접수 실패는 호출자까지 전파한다."""
     receiver = _admin_receivers()
-    refused = _smtp_send(subject, html, receiver)
+    refused = _smtp_send(subject, html, receiver, owner_footer=owner_footer)
     # 본인 사본만 접수돼도 담당자에게 전달된 것으로 저장하면 안 된다.
     failed_admin = {addr: refused[addr] for addr in receiver if addr in refused}
     if failed_admin:
         raise RuntimeError(f"담당자 메일 서버 접수 실패: {failed_admin}")
     print(f"  결과없음 메일 → {receiver}")
+    if not refused and owner_footer and OPERATIONAL_OWNER not in receiver + [GMAIL_USER]:
+        return subject
+
+
+def _valid_owner():
+    return bool(re.fullmatch(r"[^\s@,;<>]+@[^\s@,;<>]+\.[^\s@,;<>]+", OPERATIONAL_OWNER))
+
+
+def _send_owner_copy(subject, html, footer):
+    """기존 담당자 알림 자리에만 사본을 보낸다. 정규 접수·이력과 분리한다."""
+    if not footer or TEST_MODE or DRY_RUN:
+        return
+    try:
+        if _send_one(subject, _owner_html(html, footer), OPERATIONAL_OWNER, owner_copy=True):
+            raise RuntimeError("담당자 사본 SMTP 거부")
+        print("  담당자 전용 요약 SMTP 접수")
+    except Exception as error:
+        print(f"  [WARN] 담당자 사본 접수 미확인: {type(error).__name__}")
+        if DELIVERY_GUARD is not None:
+            DELIVERY_GUARD.note("owner_copy", error)
+
 
 def send_email_error(error_msg: str, trace: str, *, operational=False):
     """장애와 검토 필요 알림을 구분해 기존 담당자 경로로 발송한다."""
     from html import escape as _esc
     now_str  = datetime.now(KST).strftime("%Y년 %m월 %d일 %H:%M")
     # A single bare mailbox only: never interpret a list or executive override.
-    if not re.fullmatch(r"[^\s@,;<>]+@[^\s@,;<>]+\.[^\s@,;<>]+", OPERATIONAL_OWNER):
+    if not _valid_owner():
         print("  [WARN] 담당자 주소 미설정 또는 형식 오류; 알림 발송 보류")
         return False
     receiver = [OPERATIONAL_OWNER]  # User-approved fixed owner; never executive/admin overrides.
@@ -2323,7 +2391,7 @@ def main(provider=None):
         if _OPERATIONAL_NOTES and not DRY_RUN:
             # Best effort only; owner alert failure never resends an executive report.
             try:
-                send_email_error("임원 보고에서 보류한 분석이 있습니다.",
+                send_email_error("보고 처리 중 운영 장애가 발생했습니다.",
                                  "\n".join(dict.fromkeys(_OPERATIONAL_NOTES)), operational=True)
             except Exception as error:
                 # This is an auxiliary notice, not permission to resend a report.
@@ -2484,10 +2552,6 @@ def _run_main(provider=None):
                       if provider is not None else analyze_article(art))
             reason = _withhold_reason(result)
         if reason:
-            note = reason + ": " + art.get("title", "")[:160]
-            if art.get("article_id"):
-                note += f" [기사 ID: {art['article_id']}]"
-            _OPERATIONAL_NOTES.append(note)
             withheld_reasons[article_decision_key(art)] = reason
             continue
         analyzed.append(result)
@@ -2504,24 +2568,18 @@ def _run_main(provider=None):
         key = article_decision_key(source)
         if decisions.get(key):
             source["_event_decision"] = decisions[key]
-        # Batch event conflicts also need the owner-only title/reason notice.
-        if key in withheld_reasons:
-            note = withheld_reasons[key] + ": " + source.get("title", "")[:160]
-            if source.get("article_id"):
-                note += f" [기사 ID: {source['article_id']}]"
-            if note not in _OPERATIONAL_NOTES:
-                _OPERATIONAL_NOTES.append(note)
 
     analyzed = finalize_event_cards(analyzed, preserve_grades=provider is not None)
 
-    # Withheld-only runs use the separate owner review notice in main's finally.
-    # Never reserve executive SMTP receipts or mark withheld facts seen.
-    if not analyzed and _OPERATIONAL_NOTES:
-        print("  분석 보류 — 담당자 알림만 발송; 처리 이력 유지")
+    # Count final held IDs once, including conflicts discovered during batch selection.
+    footer = _hold_footer(withheld_reasons)
+    if not analyzed and withheld_reasons:
+        print("  전건 보류 — 담당자 전용 요약만 발송, 처리 이력 유지")
         save_filter_log(articles, hard_excluded, ai_filtered_list, [], withheld_reasons,
                         analysis_limited=analysis_limited)
         if DELIVERY_GUARD is not None:
             DELIVERY_GUARD.mark_review_only()
+        _send_owner_copy(f"{TEST_PREFIX}[인사이트] {now_str} 기준", "<html><body></body></html>", footer)
         return
 
     # Freeze only final cards actually included in the mail before SMTP DATA.
@@ -2541,6 +2599,7 @@ def _run_main(provider=None):
     # ── 6) 저장 및 발송
     print(f"\n[6/6] 메일 발송 중...")
     html = build_email_html(analyzed, len(raw), len(relevant))
+    copy_subject = None
 
     if not analyzed:
         subj = f"{TEST_PREFIX}[인사이트] {now_str} — 해당 기사 없음"
@@ -2550,10 +2609,10 @@ def _run_main(provider=None):
         if not levels.intersection({"상", "중"}):
             # 탐지됐지만 전부 '하' 등급뿐이면 전체발송 대신 담당자에게만 발송
             subj = f"{TEST_PREFIX}[인사이트] {now_str} — 영향도 낮음(하)만 탐지"
-            send_email_no_result(subj, html)
+            copy_subject = send_email_no_result(subj, html, footer)
             print(f"  ℹ️ 전량 '하' 등급 — 담당자 전용 발송으로 전환")
         else:
-            send_email(html, analyzed, len(raw))
+            copy_subject = send_email(html, analyzed, len(raw), footer)
 
     if analyzed or not subscription_production:
         save_seen(seen, sent_urls=sent_urls,
@@ -2569,6 +2628,9 @@ def _run_main(provider=None):
 
     save_filter_log(articles, hard_excluded, ai_filtered_list, analyzed, withheld_reasons,
                     analysis_limited=analysis_limited)
+
+    if copy_subject:
+        _send_owner_copy(copy_subject, html, footer)
 
     high = sum(1 for a in analyzed if a.get("analysis") and a["analysis"].get("impact_level")=="상")
     mid  = sum(1 for a in analyzed if a.get("analysis") and a["analysis"].get("impact_level")=="중")

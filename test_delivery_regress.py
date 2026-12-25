@@ -134,14 +134,15 @@ class DeliveryRegression(unittest.TestCase):
         bot.main()
         mocks["save_seen"].assert_not_called()
         self.assertEqual(len(send.call_args_list), 1)
-        alerts = [c for c in send.call_args_list if "검토 필요" in c.args[0]]
-        self.assertEqual([c.args[2] for c in alerts], [bot.OPERATIONAL_OWNER])
-        self.assertIn("원문 확인 미완료", alerts[0].args[1])
-        self.assertNotIn("런타임 오류", alerts[0].args[1])
+        subject, html, target = send.call_args.args
+        self.assertEqual(target, bot.OPERATIONAL_OWNER)
+        self.assertIn("[인사이트]", subject)
+        self.assertIn("검토 보류 1건 (본문 확인 1건)", html)
+        self.assertNotIn("런타임 오류", html)
         self.assertEqual(mocks["save_filter_log"].call_args.args[4],
                          {mocks["analyze_article"].return_value["title"]: "원문 확인 미완료"})
 
-    def test_mixed_run_sends_valid_findings_and_owner_alert(self):
+    def test_mixed_run_sends_valid_findings_and_owner_footer(self):
         mocks = self.main_fixture()
         valid = copy.deepcopy(mocks["analyze_article"].return_value)
         valid["analysis"].update(impact_level="중", impact_score=6)
@@ -156,9 +157,10 @@ class DeliveryRegression(unittest.TestCase):
         mocks["save_seen"].assert_called_once()
         self.assertEqual(mocks["save_seen"].call_args.kwargs["sent_urls"], {valid["link"]})
         self.assertEqual([a["link"] for a in mocks["build_email_html"].call_args.args[0]], [valid["link"]])
-        alerts = [c for c in send.call_args_list if "검토 필요" in c.args[0]]
-        self.assertEqual([c.args[2] for c in alerts], [bot.OPERATIONAL_OWNER])
-        self.assertTrue(any("[인사이트]" in c.args[0] for c in send.call_args_list))
+        self.assertTrue(all("[인사이트]" in c.args[0] for c in send.call_args_list))
+        copies = [c for c in send.call_args_list if "검토 보류" in c.args[1]]
+        self.assertEqual([c.args[2] for c in copies], [bot.OPERATIONAL_OWNER])
+        self.assertIn("본문 확인 1건", copies[0].args[1])
         self.assertEqual(mocks["save_filter_log"].call_args.args[4], {"다른 기사": "원문 확인 미완료"})
 
     def test_group_delivery_retains_partial_failure_behavior(self):
@@ -184,41 +186,54 @@ class DeliveryRegression(unittest.TestCase):
                                          else copy.deepcopy(article["analysis"])),
             withheld=reasons,
         )
-        self.sender()
-        with patch.object(bot, "send_email_error", return_value=True) as notice:
+        send = self.sender()
+        with patch.object(bot, "send_email_error") as notice:
             bot.main(provider)
-        notice.assert_called_once()
-        self.assertTrue(notice.call_args.kwargs["operational"])
+        notice.assert_not_called()
         self.assertEqual(mocks["save_filter_log"].call_args.args[4], reasons)
-        return notice.call_args.args[1].splitlines(), mocks
+        [body] = [c.args[1] for c in send.call_args_list if c.args[2] == bot.OPERATIONAL_OWNER]
+        self.assertIn(f"검토 보류 {len(holds)}건 (기타 검증 {len(holds)}건)", body)
+        for article in holds:
+            self.assertNotIn(article["title"], body)
+            self.assertNotIn(article["article_id"], body)
+        return mocks
 
-    def test_provider_first_article_withheld_keeps_owner_notice_and_no_report(self):
-        lines, mocks = self.provider_notice(["처음부터 보류된 기사"])
-        self.assertEqual(len(lines), 1)
-        self.assertIn("처음부터 보류된 기사", lines[0])
-        self.assertIn("held-0", lines[0])
+    def test_provider_first_article_withheld_keeps_owner_summary_and_no_report(self):
+        mocks = self.provider_notice(["처음부터 보류된 기사"])
         mocks["analyze_article"].assert_not_called()
         mocks["save_seen"].assert_not_called()
         mocks["build_email_html"].assert_not_called()
 
-    def test_provider_consecutive_holds_keep_current_source_titles(self):
-        titles = ["한미약품·삼성증권 바이오 행사", "롯데 주주우대 연계"]
-        lines, mocks = self.provider_notice(titles, valid_first=True)
-        self.assertEqual(len(lines), 2)
-        for i, title in enumerate(titles):
-            self.assertIn(title, lines[i])
-            self.assertIn(f"held-{i}", lines[i])
-        self.assertTrue(all("직전 정상 기사 제목" not in line for line in lines))
+    def test_provider_consecutive_holds_keep_only_valid_seen(self):
+        mocks = self.provider_notice(["한미약품·삼성증권 바이오 행사", "롯데 주주우대 연계"], valid_first=True)
         mocks["save_seen"].assert_called_once()
         self.assertEqual(mocks["save_seen"].call_args.kwargs["sent_urls"],
                          {"https://example.invalid/article"})
 
-    def test_provider_same_title_and_reason_holds_keep_distinct_article_ids(self):
-        lines, _ = self.provider_notice(["같은 제목", "같은 제목"], valid_first=True)
-        self.assertEqual(len(lines), 2)
-        for i, line in enumerate(lines):
-            self.assertIn("같은 제목", line)
-            self.assertIn(f"held-{i}", line)
+    def test_provider_same_title_and_reason_holds_count_distinct_article_ids(self):
+        self.provider_notice(["같은 제목", "같은 제목"], valid_first=True)
+
+    def test_footer_uses_only_fixed_labels_and_never_raw_reason(self):
+        footer = bot._hold_footer({"a": "회사 귀속 불일치", "b": "본문 절단 <img>",
+                                   "c": "본문 미수집", "d": "비공개 <script>"})
+        self.assertIn("검토 보류 4건 (귀속 확인 1건 · 본문 확인 2건 · 기타 검증 1건)", footer)
+        self.assertNotIn("비공개", footer)
+        self.assertNotIn("<img", footer)
+        self.assertNotIn("<script", footer)
+        self.assertNotIn("\n", footer)
+        self.assertEqual(bot._hold_footer({}), "")
+        for flag in ("TEST_MODE", "DRY_RUN"):
+            with patch.object(bot, flag, True), patch.object(bot, "_send_one") as send:
+                self.assertEqual(bot._hold_footer({"a": "본문 절단"}), "")
+                bot._send_owner_copy("subject", "html", footer)
+                send.assert_not_called()
+
+    def test_admin_and_sender_copies_cannot_see_owner_footer(self):
+        send = self.sender()
+        with patch.object(bot, "OPERATIONAL_OWNER", bot.NO_RESULT_RECEIVER):
+            self.assertIsNone(bot.send_email_no_result("subject", "html", "private"))
+        self.assertEqual([(c.args[2], c.args[1]) for c in send.call_args_list],
+                         [(bot.NO_RESULT_RECEIVER, "htmlprivate"), (bot.GMAIL_USER, "html")])
 
     def test_test_mode_still_sends_only_owner(self):
         self.stack.enter_context(patch.object(bot, "TEST_MODE", True))
@@ -323,8 +338,27 @@ class OwnerAlertRegression(unittest.TestCase):
         self.assertEqual(entries, {'sent-id': 'SENT', 'withheld-id': 'WITHHELD',
                                   'limited-id': 'ANALYSIS_LIMIT_EXCLUDED', 'excluded-id': 'AI_EXCLUDED'})
 
+    def test_attribution_exclusion_is_not_a_runtime_failure(self):
+        with patch.object(bot, "_ai_create", side_effect=AssertionError("API forbidden")), \
+             patch.object(bot, "_OPERATIONAL_NOTES", []):
+            article = bot.analyze_article(self.article(), external_analysis={"company_name":"한국투자증권"})
+            self.assertIsNone(article["analysis"])
+            self.assertIn("귀속", bot._withhold_reason(article))
+            self.assertFalse(bot._OPERATIONAL_NOTES)
+
+    def test_analysis_circuit_breaker_reports_one_operational_incident(self):
+        with patch.object(bot, "_ai_create", side_effect=RuntimeError("offline")), \
+             patch.object(bot, "_ai_fail_count", 0), patch.object(bot, "_OPERATIONAL_NOTES", []), \
+             patch.object(bot, "send_email_error", return_value=True) as alert, \
+             patch.object(bot, "DRY_RUN", False), patch.object(bot, "_run_main") as run:
+            run.side_effect = lambda provider: [bot.analyze_article(self.article())
+                                                for _ in range(bot.MAX_AI_FAILS + 1)]
+            bot.main()
+            alert.assert_called_once()
+            self.assertIn("연속 실패", alert.call_args.args[1])
+
     def test_run_alerts_are_separate_and_dry_run_silent(self):
-        def run(provider): bot._OPERATIONAL_NOTES.append("원문 확인 미완료")
+        def run(provider): bot._OPERATIONAL_NOTES.append("일부 수신자 SMTP 접수 실패")
         with patch.object(bot, "_run_main", side_effect=run), \
              patch.object(bot, "send_email_error", return_value=True) as alert, \
              patch.object(bot, "DRY_RUN", False):
