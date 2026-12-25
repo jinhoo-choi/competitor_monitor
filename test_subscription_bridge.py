@@ -467,7 +467,11 @@ class DeliveryIntegrityRegression(unittest.TestCase):
         state, _ = self.queue.get(self.path)
         self.assertEqual(list(state["receipts"].values()), ["accepted", "accepted"])
         self.assertEqual(self.server.sendmail.call_count, 2)
-        notice.assert_called_once()
+        notice.assert_not_called()
+        regular, owner = self.decoded_messages()
+        self.assertNotIn('검토 보류', regular[3])
+        self.assertEqual(owner[0], ['owner@example.invalid'])
+        self.assertIn('검토 보류 2건 (사건 확인 1건 · 근거 확인 1건)', owner[3])
         self.assertEqual(state["validation_withheld"], {
             explicit["article_id"]: "기존 사건과 다른 서비스·계약 주제",
             invalid["article_id"]: "원문 근거 인용 없음",
@@ -529,10 +533,11 @@ class DeliveryIntegrityRegression(unittest.TestCase):
         save.assert_not_called()
         [(targets, subject, message, html)] = self.decoded_messages()
         self.assertEqual(targets, ['owner@example.invalid'])
-        self.assertIn('[경쟁사봇 검토 필요]', subject)
+        self.assertIn('[인사이트]', subject)
         self.assertIsNone(message['Cc'])
-        self.assertIn(article['title'], html)
-        self.assertIn('개별 귀속 확인 보류', html)
+        self.assertNotIn(article['title'], html)
+        self.assertIn('검토 보류 1건 (귀속 확인 1건)', html)
+        self.assertNotIn('해당 기사 없음', html)
         log = self.queue.get('filter-logs/'+self.job['job_id']+'.json')[0]
         self.assertEqual(log['sent'], 0)
         self.assertEqual([e['decision'] for e in log['entries']], ['WITHHELD'])
@@ -646,45 +651,38 @@ class DeliveryIntegrityRegression(unittest.TestCase):
         self.assertIn('independent', saved)
         self.assertNotIn('conflict-a', saved)
         self.assertNotIn('conflict-b', saved)
-        self.assertEqual(self.server.sendmail.call_count, 3)
-        messages = self.decoded_messages()
-        for _, _, _, html in messages[:2]:
+        regular, owner = self.decoded_messages()
+        for _, subject, _, html in (regular, owner):
+            self.assertIn('[인사이트]', subject)
             self.assertNotIn('180만원', html)
             self.assertNotIn('365만원', html)
-            self.assertNotIn('검토 보류', html)
-        self.assertIn('[경쟁사봇 검토 필요]', messages[-1][1])
-        self.assertIn('동일 회차 사건 수치 충돌', messages[-1][3])
+        self.assertNotIn('검토 보류', regular[3])
+        self.assertIn('검토 보류 2건 (사건 확인 2건)', owner[3])
         bridge.acknowledge(self.queue, self.job['job_id'])
         self.consume()
-        self.assertEqual(self.server.sendmail.call_count, 3)
+        self.assertEqual(self.server.sendmail.call_count, 2)
 
     def test_low_with_holds_keeps_all_review_details_owner_only(self):
         analysis = next(iter(self.result['analyses'].values()))
         analysis.update(impact_score=3.5, impact_level='하')
         held = self.add_hold()
         self.consume()
-        messages = self.decoded_messages()
-        self.assertEqual(len(messages), 2)
-        self.assertTrue(all(targets == ['owner@example.invalid'] for targets, _, _, _ in messages))
-        self.assertTrue(all(msg['Cc'] is None for _, _, msg, _ in messages))
-        report, notice = messages
+        [report] = self.decoded_messages()
+        self.assertEqual(report[0], ['owner@example.invalid'])
+        self.assertIsNone(report[2]['Cc'])
         self.assertIn('영향도 낮음(하)만 탐지', report[1])
+        self.assertIn('검토 보류 1건 (기타 검증 1건)', report[3])
         self.assertNotIn('보류전용제목', report[3])
         self.assertNotIn('보류전용사유', report[3])
-        self.assertNotIn('검토 보류', report[3])
-        self.assertIn('[경쟁사봇 검토 필요]', notice[1])
-        self.assertIn('보류전용제목 &lt;script&gt;', notice[3])
-        self.assertIn('보류전용사유 &lt;img', notice[3])
-        self.assertNotIn('<script>', notice[3])
-        self.assertNotIn('<img src=x', notice[3])
+        self.assertNotIn(held['article_id'], report[3])
         state = self.queue.get(self.path)[0]
         self.assertEqual(list(state['receipts'].values()), ['accepted'])
         self.assertNotIn(held['link'], Path('seen_articles.json').read_text())
         bridge.acknowledge(self.queue, self.job['job_id'])
         self.consume()
-        self.assertEqual(self.server.sendmail.call_count, 2)
+        self.assertEqual(self.server.sendmail.call_count, 1)
 
-    def test_high_or_mid_with_holds_sends_valid_report_and_separate_owner_notice(self):
+    def test_high_or_mid_with_holds_replaces_alert_with_private_report_copy(self):
         # Each valid grade admits the report; neither the title nor reason may leak.
         for score, level in ((7.5, '상'), (6.0, '중')):
             with self.subTest(level=level):
@@ -692,19 +690,31 @@ class DeliveryIntegrityRegression(unittest.TestCase):
                 original = Path('seen_articles.json').read_bytes()
                 analysis = next(iter(self.result['analyses'].values()))
                 analysis.update(impact_score=score, impact_level=level)
-                self.add_hold()
-                self.consume()
+                held = self.add_hold()
+                with patch.object(bot, 'RECIPIENTS_CC', ['cc@example.invalid']):
+                    self.consume()
                 messages = self.decoded_messages()
                 self.assertEqual([m[0] for m in messages],
-                                 [['group@example.invalid'], ['owner@example.invalid'], ['owner@example.invalid']])
+                                 [['group@example.invalid'], ['cc@example.invalid'], ['owner@example.invalid']])
                 for _, subject, message, html in messages[:2]:
                     self.assertIn('[인사이트]', subject)
-                    self.assertEqual(message['Cc'], 'owner@example.invalid')
+                    self.assertEqual(message['Cc'], 'cc@example.invalid')
                     self.assertIn(analysis['summary'], html)
                     for forbidden in ('보류전용제목', '보류전용사유', '검토 보류', '분석 대기'):
                         self.assertNotIn(forbidden, html)
-                self.assertIn('[경쟁사봇 검토 필요]', messages[-1][1])
-                self.assertIn('보류전용제목', messages[-1][3])
+                _, subject, owner_message, body = messages[-1]
+                self.assertEqual(subject, messages[0][1])
+                self.assertIsNone(owner_message['Cc'])
+                self.assertNotIn('group@example.invalid', owner_message['To'])
+                self.assertEqual(body.count('검토 보류'), 1)
+                self.assertLess(body.index(analysis['summary']), body.index('검토 보류'))
+                self.assertLess(body.index('검토 보류'), body.index('</body>'))
+                for private in ('보류전용제목', '보류전용사유', held['article_id'], '<script>', '<img src=x'):
+                    self.assertNotIn(private, body)
+                state = self.queue.get(self.path)[0]
+                self.assertIn('owner_copy_attempted_at', state)
+                self.assertEqual(len(state['expected_receipts']), 2)
+                self.assertEqual(list(state['receipts'].values()), ['accepted', 'accepted'])
                 bridge.acknowledge(self.queue, self.job['job_id'])
                 self.consume()
                 self.assertEqual(self.server.sendmail.call_count, 3)
@@ -747,17 +757,47 @@ class DeliveryIntegrityRegression(unittest.TestCase):
                 self.queue = MemoryQueue(job, result)
                 self.server.sendmail.reset_mock()
 
-    def test_auxiliary_notice_failure_does_not_reopen_accepted_report(self):
+    def test_auxiliary_copy_unknown_does_not_retry_or_reopen_accepted_report(self):
         self.add_hold()
-        with patch.object(bot, 'send_email_error', side_effect=RuntimeError('notice unavailable')):
+        self.server.sendmail.side_effect = [{}, {}, ConnectionResetError('DATA unknown')]
+        with patch.object(bot, 'RECIPIENTS_CC', ['cc@example.invalid']):
             self.consume()
         state = self.queue.get(self.path)[0]
         self.assertEqual(state['status'], 'delivery_complete')
         self.assertEqual(list(state['receipts'].values()), ['accepted', 'accepted'])
-        self.assertIn({'stage':'owner_notice','error_type':'RuntimeError'}, state['diagnostic_errors'])
+        self.assertIn({'stage':'owner_copy','error_type':'ConnectionResetError'}, state['diagnostic_errors'])
         bridge.acknowledge(self.queue, self.job['job_id'])
         self.consume()
+        self.assertEqual(self.server.sendmail.call_count, 3)
+
+    def test_owner_copy_rejects_duplicate_expired_and_non_owner_before_smtp(self):
+        self.queue.files[self.path].update(status='sending', no_delivery_required=True,
+                                           review_required=True)
+        guard = bridge.DeliveryGuard(self.queue, self.job['job_id'])
+        with patch.object(bot, 'DELIVERY_GUARD', guard):
+            with self.assertRaises(ValueError):
+                bot._send_one('subject', 'body', 'other@example.invalid', owner_copy=True)
+            guard.reserve_owner_copy(bot.OPERATIONAL_OWNER)
+            with self.assertRaisesRegex(RuntimeError, '중복'):
+                bot._send_one('subject', 'body', bot.OPERATIONAL_OWNER, owner_copy=True)
+            job = self.queue.files[self.path]
+            job.pop('owner_copy_attempted_at')
+            job['expires_at'] = (bridge.now() - timedelta(minutes=1)).isoformat()
+            guard.current = None
+            with self.assertRaisesRegex(RuntimeError, '만료'):
+                bot._send_one('subject', 'body', bot.OPERATIONAL_OWNER, owner_copy=True)
+        self.server.sendmail.assert_not_called()
+
+    def test_owner_copy_skipped_if_report_history_write_fails(self):
+        self.add_hold()
+        with patch.object(bot, 'RECIPIENTS_CC', ['cc@example.invalid']), \
+             patch.object(bot, 'save_seen', side_effect=OSError('history unavailable')), \
+             self.assertRaises(OSError):
+            self.consume()
         self.assertEqual(self.server.sendmail.call_count, 2)
+        state = self.queue.get(self.path)[0]
+        self.assertFalse(state['history_write_complete'])
+        self.assertNotIn('owner_copy_attempted_at', state)
 
     def test_report_keeps_groups_and_executive_without_implicit_sender_then_ack_no_resend(self):
         from email import message_from_string
@@ -985,7 +1025,7 @@ class AnalysisLimitLoggingRegression(unittest.TestCase):
             mocks = {}
             for name, value in {'preflight': True, 'load_seen': {}, 'is_duplicate': False,
                                 'save_seen': None, 'send_email': None, 'send_email_no_result': None,
-                                'send_email_error': None, 'build_email_html': 'unchanged html'}.items():
+                                'send_email_error': None, '_send_owner_copy': None, 'build_email_html': 'unchanged html'}.items():
                 mocks[name] = stack.enter_context(patch.object(bot, name, return_value=value))
             stack.enter_context(patch.object(bot, 'hard_filter', side_effect=lambda raw: (raw, [])))
             # Analysis uses validated external data; no paid API or article fetch allowed.

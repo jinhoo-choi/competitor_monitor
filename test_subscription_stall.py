@@ -64,6 +64,28 @@ class StallRegression(unittest.TestCase):
         self.api.assert_not_called()
         self.smtp.assert_not_called()
 
+    def test_only_zero_upstream_results_alert_before_news_filters(self):
+        for items in ([], [{'title': '한국투자증권 공지'}]):
+            queue = MemoryQueue(self.job, self.result)
+            queue.files[self.job_path]['status'] = 'completed'
+            with self.subTest(items=items), ExitStack() as stack:
+                stack.enter_context(patch.object(bridge, 'import_bot', return_value=bot))
+                stack.enter_context(patch.object(bridge, 'seen_hash', return_value='seen'))
+                stack.enter_context(patch.object(bot, 'load_seen', return_value={}))
+                stack.enter_context(patch.object(bot, 'COMPETITORS', {'키움증권': ['fixture']}))
+                stack.enter_context(patch.object(bot, 'BROAD_KEYWORDS', {}))
+                stack.enter_context(patch.object(bot, '_crawl_keyword', return_value=('targeted', '키움증권', items)))
+                stack.enter_context(patch.dict(os.environ, {'GITHUB_RUN_ID':'zero-test'}))
+                notify = stack.enter_context(patch.object(bridge, 'notify_error'))
+                bridge.collect({'engine':'subscription', 'job_ttl_minutes':120}, queue)
+                self.assertEqual(queue.files['jobs/zero-test.json']['input']['raw_articles'], [])
+                if items:
+                    notify.assert_not_called()
+                else:
+                    notify.assert_called_once()
+                    self.assertIn('수집 0건', str(notify.call_args.args[0]))
+                    self.assertTrue(notify.call_args.kwargs['operational'])
+
     def test_live_pending_job_still_blocks_new_collection(self):
         with self.assertRaisesRegex(RuntimeError, '미종결'):
             self.collect()

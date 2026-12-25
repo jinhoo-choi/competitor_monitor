@@ -599,6 +599,22 @@ class DeliveryGuard:
                        delivery_skipped_reason='all_reportable_articles_withheld')
         self.change(reviewed)
 
+    def reserve_owner_copy(self, address):
+        """보고 영수증은 그대로 두고, 보조 사본의 중복 제출만 차단한다."""
+        self.require_complete()
+        key = hashlib.sha256(address.encode()).hexdigest()
+
+        def reserve(job):
+            if (job.get("status") != "sending" or job.get("owner_copy_attempted_at")
+                    or key in job.get("receipts", {}) or job.get("mode") != "production"):
+                raise RuntimeError("담당자 사본 중복·상태 오류")
+            require_live_policy(self.queue, job["input"]["policy_hash"])
+            at = now()
+            if datetime.fromisoformat(job["expires_at"]) <= at:
+                raise RuntimeError("회차 만료 — 담당자 사본 제출 금지")
+            job["owner_copy_attempted_at"] = at.isoformat()
+        self.change(reserve)
+
     def before(self, address):
         key = hashlib.sha256(address.encode()).hexdigest()
         skip = False
@@ -709,7 +725,8 @@ def collect(config, queue, mode="production", recovery_only=False, selected_ids=
     recent_events = copy.deepcopy(current_seen.get('event_records', []))
     if not isinstance(recent_events, list):
         raise ValueError('최근 발송 사건 목록 오류')
-    fresh = [] if recovery_only else bot.collect_articles(copy.deepcopy(current_seen))
+    stats = {}
+    fresh = [] if recovery_only else bot.collect_articles(copy.deepcopy(current_seen), stats=stats)
     raw, merged_seen, omissions = [], copy.deepcopy(current_seen), deferred
     carried_ids = {a['article_id'] for a in carried}
     for article in carried + fresh:
@@ -794,6 +811,10 @@ def collect(config, queue, mode="production", recovery_only=False, selected_ids=
     queue.publish_collection(snapshot, values)
     # Notify only after confirmed atomic publication. Notification failures
     # neither undo preservation nor retry the batch or an executive delivery.
+    if mode == "production" and not recovery_only and stats.get("upstream_count") == 0:
+        notify_error(RuntimeError("전체 검색 응답에서 수집 0건"),
+                     "시간·중복·자사 필터 적용 전부터 기사가 없습니다. 검색 API와 인증 상태를 확인하세요.",
+                     operational=True)
     for path, value in values.items():
         if path.startswith('jobs/') and value.get('status') == 'expired':
             try:
