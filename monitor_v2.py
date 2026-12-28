@@ -2082,11 +2082,28 @@ def send_email(html: str, analyzed: list[dict], raw_count: int, owner_footer="")
     now_str = datetime.now(KST).strftime("%m월 %d일 %H시")
     subject = f"{TEST_PREFIX}[인사이트] {now_str} 기준"
     cc = RECIPIENTS_CC if RECIPIENTS_CC else None
+    notice = None
+    try:
+        if (not TEST_MODE and not DRY_RUN and RECIPIENTS_ALL
+                and any(a["analysis"]["impact_level"] in ("상", "중")
+                        for a in _executive_articles(analyzed))):
+            import executive_notice
+            html, notice = executive_notice.prepare(html)
+    except Exception as exc:
+        print(f"  [WARN] 전체 보고 공지 생략 ({type(exc).__name__})")
+
     refused = _smtp_send(subject, html, RECIPIENTS_ALL, cc, copy_sender=False,
                          owner_footer=owner_footer)
     if refused and DELIVERY_GUARD is None:  # 구독 경로는 require_complete 실패로 한 번만 통지
         _OPERATIONAL_NOTES.append("일부 수신자 SMTP 접수 실패: " + str(len(refused)) + "건")
     if not refused:
+        if notice is not None:
+            try:
+                if DELIVERY_GUARD is not None:
+                    DELIVERY_GUARD.require_complete()
+                executive_notice.consume(notice)
+            except Exception as exc:
+                print(f"  [WARN] 전체 보고 공지 소비 미확인 ({type(exc).__name__})")
         print(f"  ✅ 발송 완료 | {subject}")
         if owner_footer and OPERATIONAL_OWNER not in RECIPIENTS_ALL + (cc or []):
             return subject

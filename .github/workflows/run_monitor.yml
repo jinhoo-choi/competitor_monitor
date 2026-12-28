@@ -34,6 +34,7 @@ jobs:
         run: pip install -r requirements.txt
 
       - name: 모니터 실행
+        id: monitor
         env:
           NAVER_CLIENT_ID:     ${{ secrets.NAVER_CLIENT_ID }}
           NAVER_CLIENT_SECRET: ${{ secrets.NAVER_CLIENT_SECRET }}
@@ -62,3 +63,20 @@ jobs:
           done
           echo "::error::seen_articles.json push 실패 — 다음 실행 중복 발송 위험"
           exit 1
+
+      # 전체 SMTP 접수 후에만 전달된 원본 SHA로 공지 한 파일을 갱신한다.
+      - name: 전체 보고 공지 소비
+        if: always() && github.ref == 'refs/heads/main' && steps.monitor.outputs.notice_sha != ''
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ steps.monitor.outputs.notice_sha }}
+          CONTENT: ${{ steps.monitor.outputs.notice_content }}
+        run: |
+          gh api --silent --method PUT "repos/$GITHUB_REPOSITORY/contents/executive_update_notice.json" \
+            -f branch=main -f sha="$SHA" -f content="$CONTENT" \
+            -f message='chore: mark delivered executive notice consumed [skip ci]' || {
+              echo "::warning::공지 상태 저장 실패 — 다음 전체 보고 전 공지 확인 필요"
+              exit 1
+            }

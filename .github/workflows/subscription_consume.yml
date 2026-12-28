@@ -77,3 +77,20 @@ jobs:
           python -c "import subscription_bridge as bridge;
           bridge.notify_error(RuntimeError('발송 후 이력 저장 또는 회차 종결 실패'),
           '발송 영수증을 보존하고 재발송을 중지했습니다. 비공개 회차 상태와 Actions를 확인하세요.')"
+
+      # 전체 SMTP 접수 후에만 전달된 원본 SHA로 공지 한 파일을 갱신한다.
+      - name: 전체 보고 공지 소비
+        if: always() && github.ref == 'refs/heads/main' && steps.result.outputs.notice_sha != ''
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ steps.result.outputs.notice_sha }}
+          CONTENT: ${{ steps.result.outputs.notice_content }}
+        run: |
+          gh api --silent --method PUT "repos/$GITHUB_REPOSITORY/contents/executive_update_notice.json" \
+            -f branch=main -f sha="$SHA" -f content="$CONTENT" \
+            -f message='chore: mark delivered executive notice consumed [skip ci]' || {
+              echo "::warning::공지 상태 저장 실패 — 다음 전체 보고 전 공지 확인 필요"
+              exit 1
+            }
