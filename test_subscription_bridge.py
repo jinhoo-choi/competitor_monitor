@@ -1,5 +1,7 @@
 """구독 결과·전송 선기록·롤백 회귀. 네트워크와 모델 호출 없이 검수."""
 import copy
+import json
+from email import message_from_string
 import hashlib
 import tempfile
 from pathlib import Path
@@ -170,6 +172,11 @@ class SubscriptionRegression(unittest.TestCase):
         server=MagicMock(); server.__enter__.return_value=server
         server.sendmail.return_value={}
         with ExitStack() as stack:
+            notice = Path(stack.enter_context(tempfile.TemporaryDirectory())) / "notice.json"
+            notice.write_text(json.dumps({"enabled": True, "consumed": False, "date": "12/28",
+                                          "category": "알림 체계", "summary": "알림 체계 정리"}))
+            stack.enter_context(patch("executive_notice.NOTICE", notice))
+            stack.enter_context(patch.dict(os.environ, GITHUB_OUTPUT=""))
             for target,name,value in [
                 (bridge,'import_bot',bot),(bridge,'seen_hash','seen'),
                 (bot,'preflight',True),(bot,'load_seen',{'ids':set(),'title_norms':[],'desc_norms':[],'events':set()}),
@@ -185,6 +192,12 @@ class SubscriptionRegression(unittest.TestCase):
             stack.enter_context(patch.object(bot,'TEST_MODE',False))
             stack.enter_context(patch.object(bot,'DRY_RUN',False))
             bridge.consume(self.config,self.queue,self.job['job_id'])
+            self.assertTrue(json.loads(notice.read_text())["consumed"])
+            for call in server.sendmail.call_args_list:
+                mail = message_from_string(call.args[2])
+                body = mail.get_payload(0).get_payload(decode=True).decode("utf-8")
+                self.assertEqual(body.count("시스템 업데이트"), 1)
+                self.assertIn("알림 체계 정리", body)
         state=self.queue.get('jobs/'+self.job['job_id']+'.json')[0]
         self.assertEqual(state['status'],'delivery_complete')
         self.assertEqual(set(state['receipts'].values()),{'accepted'})
