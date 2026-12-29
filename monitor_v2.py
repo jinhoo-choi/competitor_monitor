@@ -533,36 +533,32 @@ def is_new_stage(title: str, desc: str) -> bool:
 
 
 
-# 광범위 키워드 — {키워드: display 건수} 형태
-# 핵심 키워드(제휴·MOU·출시)는 10건, 일반은 5건, 보조는 3건
-BROAD_KEYWORDS: dict = {
-    # 핵심 — 10건
-    "증권사 제휴":          10,
-    "증권사 MOU":           10,
-    "증권사 파트너십":       10,
-    "증권 플랫폼 제휴":      10,
-    "증권사 앱 출시":        10,
-    "증권사 신규 서비스":    10,
-    # 일반 — 5건
-    "증권사 서비스 출시":     5,
-    "증권사 플랫폼 개편":     5,
-    "증권사 MTS 개편":        5,
-    "증권사 디지털 서비스":   5,
-    "온라인 증권 서비스 출시": 5,
-    "리테일 증권 플랫폼":     5,
-    "증권사 연금 IRP":        5,
-    "증권사 해외주식":         5,
-    "증권사 수수료 인하":      5,
-    "증권사 토큰증권 STO":    5,
-    "증권사 ISA 출시":        5,
-    "증권사 공모주 서비스":   5,
-    "증권사 인가":             5,
-    # 보조 — 3건
-    "증권사 이벤트 제휴":     3,
-    "증권 디지털 제휴":       3,
-    "증권사 협업":            3,
-    "증권 플랫폼 출시":       3,
-}
+# 광범위 검색도 정밀 검색과 같은 페이지 크기를 사용한다.
+BROAD_KEYWORDS = (
+    "증권사 제휴",
+    "증권사 MOU",
+    "증권사 파트너십",
+    "증권 플랫폼 제휴",
+    "증권사 앱 출시",
+    "증권사 신규 서비스",
+    "증권사 서비스 출시",
+    "증권사 플랫폼 개편",
+    "증권사 MTS 개편",
+    "증권사 디지털 서비스",
+    "온라인 증권 서비스 출시",
+    "리테일 증권 플랫폼",
+    "증권사 연금 IRP",
+    "증권사 해외주식",
+    "증권사 수수료 인하",
+    "증권사 토큰증권 STO",
+    "증권사 ISA 출시",
+    "증권사 공모주 서비스",
+    "증권사 인가",
+    "증권사 이벤트 제휴",
+    "증권 디지털 제휴",
+    "증권사 협업",
+    "증권 플랫폼 출시",
+)
 
 # 자사 기사 제외 패턴 — '신한투자증권' 속 '한투'는 독립 약칭이 아니다.
 # 한투 뒤의 조사는 허용하되 다른 단어 내부의 부분 문자열은 제외하지 않는다.
@@ -894,6 +890,7 @@ def clean_html(text: str) -> str:
 # 네이버 뉴스 API + 본문 크롤링
 # ═══════════════════════════════════════════════
 import random
+import time
 
 USER_AGENTS = [
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36",
@@ -901,20 +898,41 @@ USER_AGENTS = [
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:125.0) Gecko/20100101 Firefox/125.0",
 ]
 
-def fetch_naver_news(query: str, display: int = 5) -> list[dict]:
-    url = f"https://openapi.naver.com/v1/search/news.json?query={urllib.parse.quote(query)}&display={display}&sort=date"
-    req = urllib.request.Request(url)
-    req.add_header("X-Naver-Client-Id",     NAVER_CLIENT_ID)
-    req.add_header("X-Naver-Client-Secret", NAVER_CLIENT_SECRET)
-    try:
-        with urllib.request.urlopen(req, timeout=10) as res:
-            return json.loads(res.read().decode("utf-8")).get("items", [])
-    except Exception as e:
-        print(f"  [WARN] 네이버 API 오류 ({query}): {e}")
-        return []
+# 2027-01-25 검색 규격. 기본 61개 키워드 × 4페이지 × 2회 = 하루 최대 488회.
+NAVER_NEWS_PAGES = 4
+NAVER_PAGE_SIZE = 20
+NAVER_MAX_START = 181
+NEWS_CUTOFF_HOURS = 24
 
-# 일 1회 크론잡 기준 — 25시간으로 약간 여유
-NEWS_CUTOFF_HOURS = 17  # 18시→익일10시 최대16시간 + 지연 여유1시간
+
+def fetch_naver_news(query: str, display: int = NAVER_PAGE_SIZE) -> list[dict]:
+    """정확도순 검색. 유사기사 보완 등 소량 조회는 첫 페이지만 요청한다."""
+    display = max(1, min(display, NAVER_PAGE_SIZE))
+    pages = max(1, NAVER_NEWS_PAGES) if display == NAVER_PAGE_SIZE else 1
+    last_start = min(NAVER_MAX_START, 1 + (pages - 1) * display)
+    items = []
+    for start in range(1, last_start + 1, display):
+        params = urllib.parse.urlencode({"query": query, "display": display, "start": start})
+        req = urllib.request.Request("https://openapi.naver.com/v1/search/news.json?" + params)
+        req.add_header("X-Naver-Client-Id", NAVER_CLIENT_ID)
+        req.add_header("X-Naver-Client-Secret", NAVER_CLIENT_SECRET)
+        # 정기 검색 3개 또는 유사기사 보완 4개 스레드에서 초당 20회 미만 유지.
+        time.sleep(0.3)
+        try:
+            with urllib.request.urlopen(req, timeout=10) as res:
+                data = json.loads(res.read().decode("utf-8"))
+            page = data.get("items", [])
+            items.extend(page)
+            # 정확도순에서는 오래된 기사 뒤에도 최신 기사가 올 수 있다.
+            total = data.get("total")
+            last_result = start + len(page) - 1
+            if len(page) < display or (isinstance(total, int) and last_result >= total):
+                break
+        except Exception as e:
+            print(f"  [WARN] 네이버 API 오류 ({query}, start={start}): {e}")
+            break  # 앞에서 성공한 페이지는 보존
+    return items
+
 
 def _is_within_cutoff(pub_date_str: str) -> bool:
     """pubDate가 NEWS_CUTOFF_HOURS 이내인지 확인, 파싱 실패 시 통과"""
@@ -974,11 +992,9 @@ def fetch_article_body(url: str) -> str:
         return ""
 
 def _crawl_keyword(args: tuple) -> tuple:
-    import time as _time
-    source_type, company, kw, display = args
-    _time.sleep(0.3)
-    items = fetch_naver_news(kw, display=display)
-    return source_type, company, items
+    source_type, company, kw = args
+    return source_type, company, fetch_naver_news(kw)
+
 
 def collect_articles(seen: dict, *, stats=None) -> list[dict]:
     """병렬 크롤링: 정밀(8개사) + 광범위(전체 증권사)"""
@@ -987,9 +1003,9 @@ def collect_articles(seen: dict, *, stats=None) -> list[dict]:
     tasks = []
     for company, keywords in COMPETITORS.items():
         for kw in keywords:
-            tasks.append(("targeted", company, kw, 5))
-    for kw, display in BROAD_KEYWORDS.items():
-        tasks.append(("broad", "미확인", kw, display))
+            tasks.append(("targeted", company, kw))
+    for kw in BROAD_KEYWORDS:
+        tasks.append(("broad", "미확인", kw))
 
     results, targeted_cnt, broad_cnt = [], 0, 0
     upstream_count = 0
