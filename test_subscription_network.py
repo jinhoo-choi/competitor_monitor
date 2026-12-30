@@ -1,4 +1,6 @@
 """Offline network tests for private queue retries and Naver News search."""
+import base64
+import hashlib
 import io
 import json
 import os
@@ -42,6 +44,112 @@ class Network(unittest.TestCase):
         with patch.object(bridge.urllib.request,'urlopen',side_effect=self.error(403)) as request:
             with self.assertRaisesRegex(RuntimeError,'HTTP 403'):self.queue.request('')
             self.assertEqual(request.call_count,1)
+
+
+class ContentsReads(unittest.TestCase):
+    PRIVATE = "/repos/jinhoo-choi/insight-bot-data"
+    MAIN = "/repos/jinhoo-choi/competitor_monitor"
+
+    def setUp(self):
+        with patch.dict(os.environ, {"INSIGHT_QUEUE_TOKEN": "offline"}):
+            self.queue = bridge.Queue({"queue_repository": "jinhoo-choi/insight-bot-data",
+                                       "queue_branch": "main", "queue_prefix": "subscription/insight"})
+
+    @staticmethod
+    def responses(raw):
+        sha = hashlib.sha1(b"blob %d\0" % len(raw) + raw).hexdigest()
+        meta = {"type": "file", "size": len(raw), "sha": sha, "encoding": "none", "content": ""}
+        blob = {"sha": sha, "encoding": "base64", "content": base64.encodebytes(raw).decode()}
+        return meta, blob
+
+    def test_large_queue_json_uses_original_blob_and_returns_write_sha(self):
+        # Match the failure size without using production data.
+        raw = '{"text":"한글'.encode().ljust(1_118_450, b"x") + b'"}'
+        meta, blob = self.responses(raw)
+        with patch.object(self.queue, "api_request", side_effect=[meta, blob]) as api:
+            self.assertEqual(self.queue.get("jobs/example.json"), (json.loads(raw), meta["sha"]))
+        self.assertEqual([c.args[0] for c in api.call_args_list], [
+            self.PRIVATE + "/contents/subscription/insight/jobs/example.json?ref=main",
+            self.PRIVATE + "/git/blobs/" + meta["sha"],
+        ])
+        self.assertTrue(all(c.args[1:] == ("GET", None) for c in api.call_args_list))
+
+    def test_none_encoding_or_missing_content_each_fetches_blob(self):
+        meta, blob = self.responses(b'{"result": true}')
+        for fields in ({"encoding": "none", "content": "ignored"},
+                       {"encoding": "base64", "content": ""}, {"encoding": "base64"}):
+            obj = dict(meta, **fields)
+            if "content" not in fields:
+                del obj["content"]
+            with self.subTest(fields=fields), patch.object(self.queue, "request", side_effect=[obj, blob]):
+                self.assertEqual(self.queue.get("results/example.json"), ({"result": True}, meta["sha"]))
+
+    def test_inline_and_missing_file_need_no_blob_request(self):
+        meta, blob = self.responses(b'{"jobs": []}')
+        with patch.object(self.queue, "request", side_effect=[dict(meta, **blob), None]) as request:
+            self.assertEqual(self.queue.get("index.json"), ({"jobs": []}, meta["sha"]))
+            self.assertEqual(self.queue.get("missing.json"), (None, None))
+            self.assertEqual(request.call_count, 2)
+
+    def test_policy_fallback_stays_in_main_repository(self):
+        meta, blob = self.responses(b'{ "rules": [1, 2] }')
+        with patch.object(self.queue, "api_request", side_effect=[meta, blob]) as api:
+            self.assertEqual(self.queue.policy_hash(), bridge.digest({"rules": [1, 2]}))
+        self.assertEqual(api.call_args.args[0], self.MAIN + "/git/blobs/" + meta["sha"])
+
+    def test_history_fallback_keeps_commit_and_exact_bytes(self):
+        raw = b'{"seen": []}\r\n'.ljust(1_048_577)
+        meta, blob = self.responses(raw)
+        commit = "b" * 40
+        with patch.object(self.queue, "api_request", side_effect=[{"object": {"sha": commit}}, meta, blob]) as api:
+            self.assertEqual(self.queue.history_source(), (raw, meta["sha"], commit))
+        self.assertEqual([c.args[0] for c in api.call_args_list], [
+            self.MAIN + "/git/ref/heads/main",
+            self.MAIN + "/contents/seen_articles.json?ref=" + commit,
+            self.MAIN + "/git/blobs/" + meta["sha"],
+        ])
+
+    def test_large_job_ack_requires_accepted_receipts_and_verified_history(self):
+        history = b'{"seen": []}'.ljust(1_048_577)
+        seen_hash = hashlib.sha256(history).hexdigest()
+        meta, blob = self.responses(history)
+        commit = "a" * 40
+        for receipt in ("accepted", "uncertain"):
+            job = {"status": "delivery_complete", "receipts": {"recipient": receipt},
+                   "expected_receipts": ["recipient"], "seen_after_hash": seen_hash,
+                   "seen_after_snapshot": history.decode()}
+            responses = [*self.responses(json.dumps(job).encode()), {"object": {"sha": commit}}, meta, blob]
+            with self.subTest(receipt=receipt), patch.object(self.queue, "api_request", side_effect=responses), \
+                    patch.object(bridge, "seen_hash", return_value=seen_hash), patch.object(self.queue, "put") as put:
+                if receipt == "uncertain":
+                    with self.assertRaisesRegex(RuntimeError, "ACK"):
+                        bridge.acknowledge(self.queue, "example")
+                    put.assert_not_called()
+                else:
+                    bridge.acknowledge(self.queue, "example")
+                    put.assert_called_once()
+                    path, saved, sha = put.call_args.args
+                    self.assertEqual((path, sha), ("jobs/example.json", responses[0]["sha"]))
+                    self.assertEqual(saved["status"], "completed")
+                    self.assertEqual(saved["history_commit_sha"], commit)
+                    self.assertEqual(saved["history_blob_sha"], meta["sha"])
+
+    def test_missing_or_corrupt_blob_is_not_a_missing_job(self):
+        meta, blob = self.responses(b'{"status":"pending"}')
+        for bad in (None, dict(blob, encoding="none"), dict(blob, content=""),
+                    dict(blob, content="e30="), dict(blob, sha="0" * 40),
+                    dict(blob, content="!" + blob["content"])):
+            with self.subTest(blob=bad), patch.object(self.queue, "request", side_effect=[meta, bad]):
+                with self.assertRaisesRegex(RuntimeError, "blob"):
+                    self.queue.get("jobs/example.json")
+
+    def test_missing_or_invalid_sha_never_builds_a_blob_url(self):
+        meta, _ = self.responses(b"{}")
+        for sha in (None, "", "../main", "a" * 39):
+            with self.subTest(sha=sha), patch.object(self.queue, "request", return_value=dict(meta, sha=sha)) as req:
+                with self.assertRaisesRegex(RuntimeError, "SHA"):
+                    self.queue.get("jobs/example.json")
+                req.assert_called_once()
 
 
 class NaverNews(unittest.TestCase):

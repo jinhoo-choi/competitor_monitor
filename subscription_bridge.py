@@ -25,6 +25,7 @@ UTC = timezone.utc
 SCHEMA = 1
 POLICY_VERSION = "insight-subscription-v1"
 CONFIG = Path("subscription_config.json")
+MAIN_REPO = "/repos/jinhoo-choi/competitor_monitor"
 JOB_ID = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
 THREATS = {"신규진출", "기능강화", "수수료경쟁", "제휴·지분", "플랫폼확장"}
 
@@ -129,6 +130,35 @@ class Queue:
             raise RuntimeError("전용 대기 브랜치 없음")
         return True
 
+    def _contents_bytes(self, obj, *, root=None):
+        """Read the exact file identified by Contents, even if main moves."""
+        sha = obj.get("sha")
+        if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
+            raise RuntimeError("GitHub 파일 blob SHA 누락 또는 형식 오류")
+
+        # Contents omits inline data above 1 MiB. Never re-resolve a mutable ref.
+        if obj.get("encoding") == "none" or not obj.get("content"):
+            suffix = "/git/blobs/" + sha
+            blob = self.request(suffix) if root is None else self.api_request(root + suffix)
+            if not isinstance(blob, dict) or blob.get("encoding") != "base64":
+                raise RuntimeError("GitHub 원본 blob 누락 또는 인코딩 오류")
+            if blob.get("sha", sha) != sha:
+                raise RuntimeError("GitHub 원본 blob SHA 불일치")
+            obj = blob
+
+        content = obj.get("content")
+        if not isinstance(content, str) or not content:
+            raise RuntimeError("GitHub 원본 blob 내용 누락")
+        try:
+            raw = base64.b64decode(content.replace("\n", "").replace("\r", ""), validate=True)
+        except ValueError:
+            raise RuntimeError("GitHub 원본 blob base64 오류") from None
+        digest = hashlib.sha1(b"blob %d\0" % len(raw))
+        digest.update(raw)
+        if digest.hexdigest() != sha:
+            raise RuntimeError("GitHub 원본 blob 해시 불일치")
+        return raw
+
     def get(self, path):
         suffix = "/contents/" + self.prefix + "/" + path
         obj = self.request(suffix + "?ref=" + urllib.parse.quote(self.branch, safe=""))
@@ -136,28 +166,24 @@ class Queue:
             return None, None
         if obj.get("type") != "file":
             raise RuntimeError("대기 자료 형식 오류")
-        return json.loads(base64.b64decode(obj["content"])), obj["sha"]
+        return json.loads(self._contents_bytes(obj)), obj["sha"]
 
     def policy_hash(self):
-        obj = self.api_request('/repos/jinhoo-choi/competitor_monitor/contents/subscription_policy.json?ref=main')
+        obj = self.api_request(MAIN_REPO + '/contents/subscription_policy.json?ref=main')
         if not obj or obj.get('type') != 'file':
             raise RuntimeError('현재 분석 정책 읽기 실패')
-        return digest(json.loads(base64.b64decode(obj['content'])))
+        return digest(json.loads(self._contents_bytes(obj, root=MAIN_REPO)))
 
     def history_source(self):
-        root='/repos/jinhoo-choi/competitor_monitor'
-        ref=self.api_request(root+'/git/ref/heads/main')
+        ref=self.api_request(MAIN_REPO+'/git/ref/heads/main')
         commit=(ref or {}).get('object',{}).get('sha','')
         if not re.fullmatch(r'[0-9a-f]{40}',commit):
             raise RuntimeError('main 이력 커밋 확인 실패')
-        obj=self.api_request(root+'/contents/seen_articles.json?ref='+commit)
+        obj=self.api_request(MAIN_REPO+'/contents/seen_articles.json?ref='+commit)
         if not obj or obj.get('type')!='file':
             raise RuntimeError('main 처리 이력 읽기 실패')
-        raw=base64.b64decode(obj['content'])
-        blob=hashlib.sha1(b'blob '+str(len(raw)).encode()+b'\0'+raw).hexdigest()
-        if blob!=obj.get('sha'):
-            raise RuntimeError('main 이력 blob 증거 불일치')
-        return raw,blob,commit
+        raw = self._contents_bytes(obj, root=MAIN_REPO)
+        return raw, obj["sha"], commit
 
     def put(self, path, value, sha=None):
         payload = {"branch": self.branch,
